@@ -1,6 +1,27 @@
 # TLS Vulnerability Check Expansion Roadmap
 
-This roadmap is intended for AI agents and contributors working on expansion of checks in [vulnerabilities/vulnlist.txt](./vulnerabilities/vulnlist.txt).
+This roadmap is intended for AI agents and contributors working on expansion of checks for the following:
+- Heartbleed - CVE-2014-0160
+- CCS Injection - CVE-2014-0224
+- Ticketbleed - CVE-2016-9244
+- Opossum - CVE-2025-49812
+- ROBOT - CVE-2017-13099
+- Client-Initiated Renegotiation - CVE-2011-1473
+- CRIME - CVE-2012-4929
+- POODLE (SSL) - CVE-2014-3566
+- FREAK - CVE-2015-0204
+- DROWN - CVE-2016-0800
+- LOGJAM - CVE-2015-4000
+- BEAST - CVE-2011-3389
+- Winshock - CVE-2014-6321
+- RC4 - CVE-2013-2566
+- POODLE (TLS) - CVE-2014-8730
+- Zombie POODLE - No CVE (CWE-310)
+- GOLDENDOODLE - No CVE (CWE-310)
+- Sleeping POODLE - No CVE (CWE-310)
+- 0-Length Padding Oracle - CVE-2019-1559
+- OpenSSL AES-NI Oracle - CVE-2016-2107
+- OpenSSL Reneg NULL-deref - CVE-2021-3449
 
 ## Objectives
 
