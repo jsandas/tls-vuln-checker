@@ -35,6 +35,41 @@ type Profile struct {
 	VersionProbeErrors map[uint16]string `json:"versionProbeErrors"`
 }
 
+// SupportsVersion reports whether the target accepted the provided TLS version.
+func (p *Profile) SupportsVersion(version uint16) bool {
+	if p == nil {
+		return false
+	}
+
+	return slices.Contains(p.SupportedVersions, version)
+}
+
+// SupportsCipherSuite reports whether any supported protocol accepted the suite.
+func (p *Profile) SupportsCipherSuite(suiteID uint16) bool {
+	if p == nil {
+		return false
+	}
+
+	for _, suites := range p.SupportedCipherSuites {
+		if slices.Contains(suites, suiteID) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// CipherSuitesForVersion returns a copy of the supported suites for a version.
+func (p *Profile) CipherSuitesForVersion(version uint16) []uint16 {
+	if p == nil {
+		return nil
+	}
+
+	suites := p.SupportedCipherSuites[version]
+
+	return append([]uint16(nil), suites...)
+}
+
 // NewProfiler returns a profiler with default timeout settings.
 func NewProfiler() *Profiler {
 	return &Profiler{Timeout: defaultProbeTimeout}

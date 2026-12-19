@@ -103,3 +103,38 @@ func TestBuildHandlesStartTLSError(t *testing.T) {
 		t.Fatalf("expected version probe errors when starttls fails")
 	}
 }
+
+func TestProfileHelpers(t *testing.T) {
+	p := &Profile{
+		SupportedVersions: []uint16{tls.VersionTLS12},
+		SupportedCipherSuites: map[uint16][]uint16{
+			tls.VersionTLS12: {tls.TLS_RSA_WITH_AES_128_CBC_SHA},
+		},
+	}
+
+	if !p.SupportsVersion(tls.VersionTLS12) {
+		t.Fatal("expected SupportsVersion to report TLS 1.2")
+	}
+
+	if p.SupportsVersion(tls.VersionTLS13) {
+		t.Fatal("expected SupportsVersion to report TLS 1.3 as unsupported")
+	}
+
+	if !p.SupportsCipherSuite(tls.TLS_RSA_WITH_AES_128_CBC_SHA) {
+		t.Fatal("expected SupportsCipherSuite to report configured suite")
+	}
+
+	if p.SupportsCipherSuite(tls.TLS_RSA_WITH_AES_256_CBC_SHA) {
+		t.Fatal("expected SupportsCipherSuite to report missing suite as unsupported")
+	}
+
+	suites := p.CipherSuitesForVersion(tls.VersionTLS12)
+	if len(suites) != 1 {
+		t.Fatalf("expected one suite, got %d", len(suites))
+	}
+
+	suites[0] = tls.TLS_RSA_WITH_AES_256_CBC_SHA
+	if p.SupportedCipherSuites[tls.VersionTLS12][0] != tls.TLS_RSA_WITH_AES_128_CBC_SHA {
+		t.Fatal("expected CipherSuitesForVersion to return a copy")
+	}
+}

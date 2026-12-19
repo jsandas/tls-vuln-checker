@@ -38,6 +38,14 @@ Detects weak Debian/OpenSSL key material (CVE-2008-0166) by comparing a certific
 
 > **Note**: This check requires blacklist files to be present at `resources/weakkeys/` (relative to the working directory) or at the path specified by the `WEAKKEY_PATH` environment variable. Run `make setup-local` to download the blacklist files before using this check.
 
+### RC4
+
+Checks whether the target negotiates any RC4-based TLS cipher suites, which indicates exposure to known RC4 cryptographic weaknesses.
+
+### BEAST (Risk Condition)
+
+Checks for the protocol/cipher support condition associated with BEAST risk: TLS 1.0 enabled with at least one CBC-mode cipher suite.
+
 ## Shared TLS Capability Profiler
 
 The project now includes an initial shared profiler at `vulnerabilities/tlsprofile` that probes:
@@ -62,6 +70,8 @@ Current APIs:
 - `ccs.CCSInjection.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error`.
 - `heartbleed.Heartbleed.Check(host, port, tlsVers)` sets `Vulnerable` and `ExtensionEnabled`.
 - `debianweakkey.DebianWeakKey.Check(keysize, modulus)` sets `Vulnerable` to `yes`, `no`, `error`, or `uncommonKey` for unsupported key sizes.
+- `rc4.RC4.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on RC4 suite support.
+- `beast.BEAST.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` for the TLS 1.0 + CBC risk condition.
 
 ```go
 package main
