@@ -8,15 +8,18 @@ import (
 	"net"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jsandas/starttls-go/starttls"
+	"github.com/jsandas/tls-simulator/simulator"
 )
 
 const defaultProbeTimeout = 5 * time.Second
 
 // startTLSFunc is a package-level variable so it can be replaced in tests.
 var startTLSFunc = starttls.StartTLS
+var performSimulatorHandshakeFunc = simulator.PerformTLSHandshake
 
 // Profiler probes a target endpoint for TLS capabilities.
 type Profiler struct {
@@ -111,10 +114,21 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 	for _, version := range versions {
 		supported, err := probeVersion(ctx, timeout, host, port, version)
 		if err != nil {
-			profile.VersionProbeErrors[version] = err.Error()
+			mergeVersionError(profile.VersionProbeErrors, version, "go-tls", err)
 		}
 
 		if supported {
+			profile.SupportedVersions = append(profile.SupportedVersions, version)
+		}
+	}
+
+	for _, version := range versions {
+		supported, err := probeVersionWithSimulator(host, port, version)
+		if err != nil {
+			mergeVersionError(profile.VersionProbeErrors, version, "simulator", err)
+		}
+
+		if supported && !slices.Contains(profile.SupportedVersions, version) {
 			profile.SupportedVersions = append(profile.SupportedVersions, version)
 		}
 	}
@@ -128,6 +142,21 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 
 		for _, suite := range candidateSuites {
 			supported, err := probeCipherSuite(ctx, timeout, host, port, version, suite)
+			if err != nil {
+				continue
+			}
+
+			if supported {
+				profile.SupportedCipherSuites[version] = append(profile.SupportedCipherSuites[version], suite)
+			}
+		}
+
+		for _, suite := range simulatorCipherSuitesForVersion(version) {
+			if slices.Contains(profile.SupportedCipherSuites[version], suite) {
+				continue
+			}
+
+			supported, err := probeCipherSuiteWithSimulator(host, port, version, suite)
 			if err != nil {
 				continue
 			}
@@ -197,6 +226,34 @@ func probeCipherSuite(
 	return true, nil
 }
 
+func probeVersionWithSimulator(host, port string, version uint16) (bool, error) {
+	target := net.JoinHostPort(host, port)
+	result, err := performSimulatorHandshakeFunc(version, nil, nil, target)
+	if err != nil {
+		return false, err
+	}
+
+	if result == nil {
+		return false, errors.New("simulator returned nil result")
+	}
+
+	return result.Protocol == int(version), nil
+}
+
+func probeCipherSuiteWithSimulator(host, port string, version uint16, suite uint16) (bool, error) {
+	target := net.JoinHostPort(host, port)
+	result, err := performSimulatorHandshakeFunc(version, []uint16{suite}, nil, target)
+	if err != nil {
+		return false, err
+	}
+
+	if result == nil {
+		return false, errors.New("simulator returned nil result")
+	}
+
+	return result.Protocol == int(version) && result.Cipher == suite, nil
+}
+
 func handshake(ctx context.Context, timeout time.Duration, host, port string, cfg *tls.Config) error {
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -257,4 +314,50 @@ func serverNameFromHost(host string) string {
 	}
 
 	return host
+}
+
+func mergeVersionError(errorMap map[uint16]string, version uint16, source string, err error) {
+	if err == nil {
+		return
+	}
+
+	formatted := source + ": " + err.Error()
+	current := errorMap[version]
+	if current == "" {
+		errorMap[version] = formatted
+
+		return
+	}
+
+	if strings.Contains(current, formatted) {
+		return
+	}
+
+	errorMap[version] = current + "; " + formatted
+}
+
+func simulatorCipherSuitesForVersion(version uint16) []uint16 {
+	if version > tls.VersionTLS12 {
+		return nil
+	}
+
+	return []uint16{
+		0x0003, // TLS_RSA_EXPORT_WITH_RC4_40_MD5
+		0x0004, // TLS_RSA_WITH_RC4_128_MD5
+		0x0005, // TLS_RSA_WITH_RC4_128_SHA
+		0x0008, // TLS_RSA_EXPORT_WITH_DES40_CBC_SHA
+		0x0009, // TLS_RSA_WITH_DES_CBC_SHA
+		0x000A, // TLS_RSA_WITH_3DES_EDE_CBC_SHA
+		0x002F, // TLS_RSA_WITH_AES_128_CBC_SHA
+		0x0035, // TLS_RSA_WITH_AES_256_CBC_SHA
+		0x0060, // TLS_RSA_EXPORT1024_WITH_RC4_56_MD5
+		0x0061, // TLS_RSA_EXPORT1024_WITH_RC2_CBC_56_MD5
+		0x0062, // TLS_RSA_EXPORT1024_WITH_DES_CBC_SHA
+		0x0064, // TLS_RSA_EXPORT1024_WITH_RC4_56_SHA
+		0xC007, // TLS_ECDHE_ECDSA_WITH_RC4_128_SHA
+		0xC011, // TLS_ECDHE_RSA_WITH_RC4_128_SHA
+		0xC012, // TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA
+		0xC013, // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+		0xC014, // TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+	}
 }

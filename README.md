@@ -52,6 +52,9 @@ The project now includes an initial shared profiler at `vulnerabilities/tlsprofi
 
 - Supported TLS protocol versions (`TLS 1.0` to `TLS 1.3`)
 - Supported TLS cipher suites for `TLS 1.0` to `TLS 1.2`
+- Merged results from two probe sources:
+  - Go-native TLS handshakes
+  - `tls-simulator` ClientHello/ServerHello probing for legacy suite signals
 
 This profiler is intended as the foundation for future vulnerability checks that are primarily based on protocol and cipher support signals.
 

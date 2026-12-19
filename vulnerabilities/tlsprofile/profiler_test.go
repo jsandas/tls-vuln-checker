@@ -9,6 +9,9 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+
+	"github.com/jsandas/tls-simulator/ftls"
+	tlssim "github.com/jsandas/tls-simulator/simulator"
 )
 
 func TestBuildValidatesInputs(t *testing.T) {
@@ -31,6 +34,8 @@ func TestBuildValidatesInputs(t *testing.T) {
 }
 
 func TestBuildDetectsTLS12Server(t *testing.T) {
+	stubSimulatorError(t)
+
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 		rw.WriteHeader(http.StatusOK)
 		_, _ = rw.Write([]byte("ok"))
@@ -68,6 +73,8 @@ func TestBuildDetectsTLS12Server(t *testing.T) {
 }
 
 func TestBuildHandlesStartTLSError(t *testing.T) {
+	stubSimulatorError(t)
+
 	old := startTLSFunc
 	startTLSFunc = func(_ context.Context, _ net.Conn, _ string) error {
 		return errors.New("starttls-failure")
@@ -104,6 +111,50 @@ func TestBuildHandlesStartTLSError(t *testing.T) {
 	}
 }
 
+func TestBuildMergesSimulatorProbeData(t *testing.T) {
+	oldStartTLS := startTLSFunc
+	startTLSFunc = func(_ context.Context, _ net.Conn, _ string) error {
+		return errors.New("force go probe failure")
+	}
+	t.Cleanup(func() { startTLSFunc = oldStartTLS })
+
+	oldSimulator := performSimulatorHandshakeFunc
+	performSimulatorHandshakeFunc = func(
+		protocolVer uint16,
+		ciphers []uint16,
+		_ []ftls.CurveID,
+		_ string,
+	) (*tlssim.TLSHandshakeResult, error) {
+		if len(ciphers) == 0 && protocolVer == tls.VersionTLS10 {
+			return &tlssim.TLSHandshakeResult{Protocol: int(tls.VersionTLS10)}, nil
+		}
+
+		if len(ciphers) == 1 && protocolVer == tls.VersionTLS10 && ciphers[0] == 0x0005 {
+			return &tlssim.TLSHandshakeResult{
+				Protocol: int(tls.VersionTLS10),
+				Cipher:   0x0005,
+			}, nil
+		}
+
+		return nil, errors.New("unsupported probe")
+	}
+	t.Cleanup(func() { performSimulatorHandshakeFunc = oldSimulator })
+
+	p := NewProfiler()
+	profile, err := p.Build(context.Background(), "127.0.0.1", "443")
+	if err != nil {
+		t.Fatalf("unexpected build error: %v", err)
+	}
+
+	if !profile.SupportsVersion(tls.VersionTLS10) {
+		t.Fatalf("expected TLS 1.0 support from simulator probe, got: %v", profile.SupportedVersions)
+	}
+
+	if !profile.SupportsCipherSuite(0x0005) {
+		t.Fatalf("expected RC4 suite support from simulator probe, got: %v", profile.SupportedCipherSuites)
+	}
+}
+
 func TestProfileHelpers(t *testing.T) {
 	p := &Profile{
 		SupportedVersions: []uint16{tls.VersionTLS12},
@@ -137,4 +188,15 @@ func TestProfileHelpers(t *testing.T) {
 	if p.SupportedCipherSuites[tls.VersionTLS12][0] != tls.TLS_RSA_WITH_AES_128_CBC_SHA {
 		t.Fatal("expected CipherSuitesForVersion to return a copy")
 	}
+}
+
+func stubSimulatorError(t *testing.T) {
+	t.Helper()
+
+	old := performSimulatorHandshakeFunc
+	performSimulatorHandshakeFunc = func(uint16, []uint16, []ftls.CurveID, string) (*tlssim.TLSHandshakeResult, error) {
+		return nil, errors.New("simulator disabled for this test")
+	}
+
+	t.Cleanup(func() { performSimulatorHandshakeFunc = old })
 }
