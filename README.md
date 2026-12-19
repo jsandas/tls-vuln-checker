@@ -46,6 +46,18 @@ Checks whether the target negotiates any RC4-based TLS cipher suites, which indi
 
 Checks for the protocol/cipher support condition associated with BEAST risk: TLS 1.0 enabled with at least one CBC-mode cipher suite.
 
+### DROWN (Risk Signal)
+
+Checks for DROWN exposure signals by testing SSLv2 support and SSLv2-export style cipher support.
+
+### POODLE (SSL)
+
+Checks for the SSL POODLE risk condition: SSLv3 support with at least one CBC-mode cipher suite.
+
+### CRIME
+
+Checks for TLS-level compression support by probing whether the server negotiates non-null compression.
+
 ## Shared TLS Capability Profiler
 
 The project now includes an initial shared profiler at `vulnerabilities/tlsprofile` that probes:
@@ -75,6 +87,9 @@ Current APIs:
 - `debianweakkey.DebianWeakKey.Check(keysize, modulus)` sets `Vulnerable` to `yes`, `no`, `error`, or `uncommonKey` for unsupported key sizes.
 - `rc4.RC4.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on RC4 suite support.
 - `beast.BEAST.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` for the TLS 1.0 + CBC risk condition.
+- `drown.DROWN.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on SSLv2 and export-cipher signals.
+- `poodlessl.POODLESSL.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on SSLv3 + CBC support.
+- `crime.CRIME.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS compression negotiation.
 
 ```go
 package main

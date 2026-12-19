@@ -17,6 +17,13 @@ import (
 
 const defaultProbeTimeout = 5 * time.Second
 
+const (
+	// VersionSSL20 represents SSL 2.0 for simulator-based probing.
+	VersionSSL20 uint16 = 0x0002
+	// VersionSSL30 represents SSL 3.0 for simulator-based probing.
+	VersionSSL30 uint16 = 0x0300
+)
+
 // startTLSFunc is a package-level variable so it can be replaced in tests.
 var startTLSFunc = starttls.StartTLS
 var performSimulatorHandshakeFunc = simulator.PerformTLSHandshake
@@ -36,6 +43,14 @@ type Profile struct {
 	SupportedCipherSuites map[uint16][]uint16 `json:"supportedCipherSuites"`
 	// VersionProbeErrors stores failed version probe errors by version.
 	VersionProbeErrors map[uint16]string `json:"versionProbeErrors"`
+	// CompressionSupported reports if any probe negotiated non-null compression.
+	CompressionSupported bool `json:"compressionSupported"`
+	// CompressionSupportedVersions stores versions where compression was negotiated.
+	CompressionSupportedVersions []uint16 `json:"compressionSupportedVersions"`
+	// CompressionProbedVersions stores versions where compression probing succeeded.
+	CompressionProbedVersions []uint16 `json:"compressionProbedVersions"`
+	// CompressionProbeErrors stores failed compression probe errors by version.
+	CompressionProbeErrors map[uint16]string `json:"compressionProbeErrors"`
 }
 
 // SupportsVersion reports whether the target accepted the provided TLS version.
@@ -102,9 +117,12 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 		Port:                 port,
 		SupportedCipherSuites: make(map[uint16][]uint16),
 		VersionProbeErrors:    make(map[uint16]string),
+		CompressionProbeErrors: make(map[uint16]string),
 	}
 
 	versions := []uint16{
+		VersionSSL20,
+		VersionSSL30,
 		tls.VersionTLS10,
 		tls.VersionTLS11,
 		tls.VersionTLS12,
@@ -112,13 +130,15 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 	}
 
 	for _, version := range versions {
-		supported, err := probeVersion(ctx, timeout, host, port, version)
-		if err != nil {
-			mergeVersionError(profile.VersionProbeErrors, version, "go-tls", err)
-		}
+		if version >= tls.VersionTLS10 {
+			supported, err := probeVersion(ctx, timeout, host, port, version)
+			if err != nil {
+				mergeVersionError(profile.VersionProbeErrors, version, "go-tls", err)
+			}
 
-		if supported {
-			profile.SupportedVersions = append(profile.SupportedVersions, version)
+			if supported {
+				profile.SupportedVersions = append(profile.SupportedVersions, version)
+			}
 		}
 	}
 
@@ -171,8 +191,33 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 		})
 	}
 
+	for _, version := range profile.SupportedVersions {
+		if !isCompressionProbeVersion(version) {
+			continue
+		}
+
+		supported, err := probeCompressionSupport(ctx, timeout, host, port, version)
+		if err != nil {
+			mergeVersionError(profile.CompressionProbeErrors, version, "simulator", err)
+			continue
+		}
+
+		profile.CompressionProbedVersions = append(profile.CompressionProbedVersions, version)
+
+		if supported {
+			profile.CompressionSupported = true
+			profile.CompressionSupportedVersions = append(profile.CompressionSupportedVersions, version)
+		}
+	}
+
 	sort.Slice(profile.SupportedVersions, func(i, j int) bool {
 		return profile.SupportedVersions[i] < profile.SupportedVersions[j]
+	})
+	sort.Slice(profile.CompressionProbedVersions, func(i, j int) bool {
+		return profile.CompressionProbedVersions[i] < profile.CompressionProbedVersions[j]
+	})
+	sort.Slice(profile.CompressionSupportedVersions, func(i, j int) bool {
+		return profile.CompressionSupportedVersions[i] < profile.CompressionSupportedVersions[j]
 	})
 
 	return profile, nil
@@ -360,4 +405,12 @@ func simulatorCipherSuitesForVersion(version uint16) []uint16 {
 		0xC013, // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
 		0xC014, // TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
 	}
+}
+
+func isCompressionProbeVersion(version uint16) bool {
+	if version == VersionSSL20 || version > tls.VersionTLS12 {
+		return false
+	}
+
+	return true
 }
