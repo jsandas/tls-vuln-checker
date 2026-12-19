@@ -66,6 +66,22 @@ Checks for export RSA cipher support signals associated with FREAK-risk configur
 
 Checks for export DHE cipher support signals associated with LOGJAM-risk configurations.
 
+### POODLE (TLS) (Risk Signal)
+
+Checks for TLS 1.0-1.2 CBC support, which is a prerequisite risk signal for TLS padding-oracle POODLE-class vulnerabilities.
+
+### Zombie POODLE (Risk Signal)
+
+Checks for TLS 1.0-1.2 CBC support as a prerequisite risk signal.
+
+### GOLDENDOODLE (Risk Signal)
+
+Checks for TLS 1.0-1.2 CBC support as a prerequisite risk signal.
+
+### Sleeping POODLE (Risk Signal)
+
+Checks for TLS 1.0-1.2 CBC support as a prerequisite risk signal.
+
 ## Shared TLS Capability Profiler
 
 The project now includes an initial shared profiler at `vulnerabilities/tlsprofile` that probes:
@@ -100,6 +116,10 @@ Current APIs:
 - `crime.CRIME.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS compression negotiation.
 - `freak.FREAK.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on export RSA suite support.
 - `logjam.LOGJAM.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on export DHE suite support.
+- `poodletls.POODLETLS.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
+- `zombiepoodle.ZombiePOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
+- `goldendoodle.GOLDENDOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
+- `sleepingpoodle.SleepingPOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
 
 ```go
 package main
