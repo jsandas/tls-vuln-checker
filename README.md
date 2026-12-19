@@ -94,6 +94,10 @@ Performs a best-effort active probe by sending a second ClientHello on the same 
 
 Performs an active RSA-key-exchange probe and compares immediate server behavior for valid versus malformed encrypted pre-master secrets to detect oracle-style response differences.
 
+### Opossum (Active Probe)
+
+Performs an HTTP protocol probe and flags endpoints that accept `Upgrade: TLS/*` with `101 Switching Protocols`, which indicates risky TLS-upgrade behavior associated with CVE-2025-49812 conditions.
+
 ## Shared TLS Capability Profiler
 
 The project now includes an initial shared profiler at `vulnerabilities/tlsprofile` that probes:
@@ -135,6 +139,7 @@ Current APIs:
 - `ticketbleed.Ticketbleed.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on active SessionTicket extension inspection.
 - `clientreneg.ClientInitiatedRenegotiation.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active second-ClientHello probe.
 - `robot.ROBOT.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on valid-vs-invalid RSA pre-master probe behavior.
+- `opossum.Opossum.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on active HTTP TLS-upgrade acceptance probing.
 
 ```go
 package main
