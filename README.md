@@ -82,6 +82,14 @@ Performs an active malformed-CBC-record probe after confirming TLS 1.0-1.2 CBC s
 
 Performs an active malformed-CBC-record probe after confirming TLS 1.0-1.2 CBC support.
 
+### Ticketbleed
+
+Performs an active ServerHello inspection and flags vulnerable behavior when the `session_ticket` extension carries unexpected non-empty extension data.
+
+### Client-Initiated Renegotiation (Active Probe)
+
+Performs a best-effort active probe by sending a second ClientHello on the same connection and checking whether the server responds with another ServerHello.
+
 ## Shared TLS Capability Profiler
 
 The project now includes an initial shared profiler at `vulnerabilities/tlsprofile` that probes:
@@ -120,6 +128,8 @@ Current APIs:
 - `zombiepoodle.ZombiePOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
 - `goldendoodle.GOLDENDOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
 - `sleepingpoodle.SleepingPOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
+- `ticketbleed.Ticketbleed.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on active SessionTicket extension inspection.
+- `clientreneg.ClientInitiatedRenegotiation.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active second-ClientHello probe.
 
 ```go
 package main
