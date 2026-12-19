@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodleactive"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodlecommon"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
@@ -16,6 +17,7 @@ const (
 
 // profileBuilderFunc is package-level for deterministic tests.
 var profileBuilderFunc = buildProfile
+var oracleProbeFunc = poodleactive.CheckPaddingOracle
 
 // GOLDENDOODLE checks for the GOLDENDOODLE risk signal.
 type GOLDENDOODLE struct {
@@ -35,7 +37,20 @@ func (g *GOLDENDOODLE) Check(host, port string) error {
 	}
 
 	if poodlecommon.HasTLSCBCSupport(profile) {
-		g.Vulnerable = vulnerable
+		detected, probeErr := oracleProbeFunc(host, port)
+		if probeErr != nil {
+			g.Vulnerable = testFailed
+
+			return probeErr
+		}
+
+		if detected {
+			g.Vulnerable = vulnerable
+
+			return nil
+		}
+
+		g.Vulnerable = notVulnerable
 
 		return nil
 	}

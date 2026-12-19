@@ -68,19 +68,19 @@ Checks for export DHE cipher support signals associated with LOGJAM-risk configu
 
 ### POODLE (TLS) (Risk Signal)
 
-Checks for TLS 1.0-1.2 CBC support, which is a prerequisite risk signal for TLS padding-oracle POODLE-class vulnerabilities.
+Performs an active malformed-CBC-record probe after confirming TLS 1.0-1.2 CBC support, and reports vulnerable when oracle-like response differences are observed.
 
 ### Zombie POODLE (Risk Signal)
 
-Checks for TLS 1.0-1.2 CBC support as a prerequisite risk signal.
+Performs an active malformed-CBC-record probe after confirming TLS 1.0-1.2 CBC support.
 
 ### GOLDENDOODLE (Risk Signal)
 
-Checks for TLS 1.0-1.2 CBC support as a prerequisite risk signal.
+Performs an active malformed-CBC-record probe after confirming TLS 1.0-1.2 CBC support.
 
 ### Sleeping POODLE (Risk Signal)
 
-Checks for TLS 1.0-1.2 CBC support as a prerequisite risk signal.
+Performs an active malformed-CBC-record probe after confirming TLS 1.0-1.2 CBC support.
 
 ## Shared TLS Capability Profiler
 
