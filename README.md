@@ -38,6 +38,15 @@ Detects weak Debian/OpenSSL key material (CVE-2008-0166) by comparing a certific
 
 > **Note**: This check requires blacklist files to be present at `resources/weakkeys/` (relative to the working directory) or at the path specified by the `WEAKKEY_PATH` environment variable. Run `make setup-local` to download the blacklist files before using this check.
 
+## Shared TLS Capability Profiler
+
+The project now includes an initial shared profiler at `vulnerabilities/tlsprofile` that probes:
+
+- Supported TLS protocol versions (`TLS 1.0` to `TLS 1.3`)
+- Supported TLS cipher suites for `TLS 1.0` to `TLS 1.2`
+
+This profiler is intended as the foundation for future vulnerability checks that are primarily based on protocol and cipher support signals.
+
 ## Installation
 
 ```bash
