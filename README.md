@@ -58,6 +58,14 @@ Checks for the SSL POODLE risk condition: SSLv3 support with at least one CBC-mo
 
 Checks for TLS-level compression support by probing whether the server negotiates non-null compression.
 
+### FREAK (Risk Signal)
+
+Checks for export RSA cipher support signals associated with FREAK-risk configurations.
+
+### LOGJAM (Risk Signal)
+
+Checks for export DHE cipher support signals associated with LOGJAM-risk configurations.
+
 ## Shared TLS Capability Profiler
 
 The project now includes an initial shared profiler at `vulnerabilities/tlsprofile` that probes:
@@ -90,6 +98,8 @@ Current APIs:
 - `drown.DROWN.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on SSLv2 and export-cipher signals.
 - `poodlessl.POODLESSL.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on SSLv3 + CBC support.
 - `crime.CRIME.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS compression negotiation.
+- `freak.FREAK.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on export RSA suite support.
+- `logjam.LOGJAM.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on export DHE suite support.
 
 ```go
 package main
