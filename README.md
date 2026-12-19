@@ -90,6 +90,10 @@ Performs an active ServerHello inspection and flags vulnerable behavior when the
 
 Performs a best-effort active probe by sending a second ClientHello on the same connection and checking whether the server responds with another ServerHello.
 
+### ROBOT (Active Probe)
+
+Performs an active RSA-key-exchange probe and compares immediate server behavior for valid versus malformed encrypted pre-master secrets to detect oracle-style response differences.
+
 ## Shared TLS Capability Profiler
 
 The project now includes an initial shared profiler at `vulnerabilities/tlsprofile` that probes:
@@ -130,6 +134,7 @@ Current APIs:
 - `sleepingpoodle.SleepingPOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
 - `ticketbleed.Ticketbleed.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on active SessionTicket extension inspection.
 - `clientreneg.ClientInitiatedRenegotiation.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active second-ClientHello probe.
+- `robot.ROBOT.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on valid-vs-invalid RSA pre-master probe behavior.
 
 ```go
 package main
