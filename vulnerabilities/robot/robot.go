@@ -296,10 +296,11 @@ func buildClientHello(host string) []byte {
 		ServerName: host,
 		MinVersion: tls.VersionTLS10,
 		MaxVersion: tls.VersionTLS12,
+		//gosec:disable G402 -- Bad Cipher Suites are intentionally used in this project
 		CipherSuites: []uint16{
-			tls.TLS_RSA_WITH_AES_256_CBC_SHA,  //nolint:gosec // G402 Bad Cipher Suites are intentionally used in this project
-			tls.TLS_RSA_WITH_AES_128_CBC_SHA,  //nolint:gosec // G402 Bad Cipher Suites are intentionally used in this project
-			tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA, //nolint:gosec // G402 Bad Cipher Suites are intentionally used in this project
+			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
+			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
+			tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
 		},
 	}
 

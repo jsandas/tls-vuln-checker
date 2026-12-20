@@ -236,7 +236,8 @@ func probeVersion(
 	version uint16,
 ) (bool, error) {
 	cfg := &tls.Config{
-		InsecureSkipVerify: true, //nolint:gosec // G402 InsecureSkipVerify are intentionally used in this project
+		//gosec:disable G402 -- InsecureSkipVerify is intentionally used in this project
+		InsecureSkipVerify: true,
 		MinVersion:         version,
 		MaxVersion:         version,
 		ServerName:         serverNameFromHost(host),
@@ -262,7 +263,8 @@ func probeCipherSuite(
 	suite uint16,
 ) (bool, error) {
 	cfg := &tls.Config{
-		InsecureSkipVerify: true, //nolint:gosec // G402 InsecureSkipVerify are intentionally used in this project
+		//gosec:disable G402 -- InsecureSkipVerify is intentionally used in this project
+		InsecureSkipVerify: true,
 		MinVersion:         version,
 		MaxVersion:         version,
 		ServerName:         serverNameFromHost(host),

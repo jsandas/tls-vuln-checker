@@ -65,7 +65,7 @@ quality: fmt-check go-mod-tidy lint
 	@echo "All code quality checks passed!"
 
 security:
-	gosec -fmt sarif -out results.sarif ./...
+	gosec ./...
 
 # Show help
 help:
