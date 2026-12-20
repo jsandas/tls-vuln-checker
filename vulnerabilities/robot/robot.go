@@ -250,7 +250,7 @@ func buildClientKeyExchange(pub *rsa.PublicKey, valid bool) ([]byte, error) {
 			return nil, err
 		}
 
-		c, err := rsa.EncryptPKCS1v15(rand.Reader, pub, premaster)
+		c, err := rsa.EncryptPKCS1v15(rand.Reader, pub, premaster) //nolint:staticcheck // SA1019 rsa.EncryptPKCS1v15 is deprecated but used intentionally
 		if err != nil {
 			return nil, err
 		}

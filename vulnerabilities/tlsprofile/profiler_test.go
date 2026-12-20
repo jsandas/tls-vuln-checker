@@ -17,7 +17,7 @@ import (
 func TestBuildValidatesInputs(t *testing.T) {
 	p := NewProfiler()
 
-	_, err := p.Build(nil, "127.0.0.1", "443")
+	_, err := p.Build(nil, "127.0.0.1", "443") //nolint:staticcheck // SA1012 this is intentionally passing a nil context to test validation
 	if err == nil {
 		t.Fatal("expected error for nil context")
 	}
