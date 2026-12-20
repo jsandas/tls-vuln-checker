@@ -14,8 +14,8 @@ const (
 )
 
 const (
-	signalNone            = "none"
-	signalSSLv2Supported  = "sslv2_supported"
+	signalNone             = "none"
+	signalSSLv2Supported   = "sslv2_supported"
 	signalExportCipherRisk = "export_cipher_risk"
 )
 

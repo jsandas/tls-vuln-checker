@@ -114,10 +114,10 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 	}
 
 	profile := &Profile{
-		Host:                 host,
-		Port:                 port,
-		SupportedCipherSuites: make(map[uint16][]uint16),
-		VersionProbeErrors:    make(map[uint16]string),
+		Host:                   host,
+		Port:                   port,
+		SupportedCipherSuites:  make(map[uint16][]uint16),
+		VersionProbeErrors:     make(map[uint16]string),
 		CompressionProbeErrors: make(map[uint16]string),
 	}
 

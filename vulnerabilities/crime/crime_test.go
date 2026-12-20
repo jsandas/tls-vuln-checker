@@ -33,7 +33,7 @@ func TestCheckNotVulnerableWhenCompressionUnsupported(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
-			SupportedVersions:        []uint16{0x0301, 0x0303},
+			SupportedVersions:         []uint16{0x0301, 0x0303},
 			CompressionProbedVersions: []uint16{0x0301, 0x0303},
 		}, nil
 	}
