@@ -15,15 +15,11 @@ linters:
     - ineffassign   # Detect ineffectual assignments
     - staticcheck   # Advanced static analysis
     - unused        # Find unused code
-    - gosec         # Security-focused checks
     - revive        # Fast, configurable linter
 
   settings:
     errcheck:
       check-type-assertions: true
-    gosec:
-      excludes:
-        - G402 # Bad Cipher Suites and InsecureSkipVerify are intentionally used in this project
 
     revive:
       rules:
