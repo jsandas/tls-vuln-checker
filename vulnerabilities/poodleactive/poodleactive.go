@@ -74,7 +74,7 @@ func runMalformedRecordProbe(host, port string, mutation mutationKind) (Behavior
 	recorder := &recordingConn{Conn: rawConn}
 
 	cfg := &tls.Config{
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: true, //nolint:gosec // G402 InsecureSkipVerify are intentionally used in this project
 		MinVersion:         tls.VersionTLS10,
 		MaxVersion:         tls.VersionTLS12,
 		ServerName:         serverNameFromHost(host),
