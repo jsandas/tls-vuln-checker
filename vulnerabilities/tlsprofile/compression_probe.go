@@ -99,9 +99,8 @@ func sendClientHello(
 	defer cancel()
 
 	target := net.JoinHostPort(host, port)
-	dialer := &net.Dialer{}
 
-	conn, err := dialer.DialContext(probeCtx, "tcp", target)
+	conn, err := dialContextFunc(probeCtx, "tcp", target)
 	if err != nil {
 		return nil, fmt.Errorf("connection failed: %w", err)
 	}

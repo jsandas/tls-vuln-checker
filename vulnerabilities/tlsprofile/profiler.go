@@ -24,7 +24,8 @@ const (
 	VersionSSL30 uint16 = 0x0300
 )
 
-// startTLSFunc is a package-level variable so it can be replaced in tests.
+// dialContextFunc and startTLSFunc are package-level variables so they can be replaced in tests.
+var dialContextFunc = (&net.Dialer{}).DialContext
 var startTLSFunc = starttls.StartTLS
 var performSimulatorHandshakeFunc = simulator.PerformTLSHandshake
 var performSimulatorSSLv2HandshakeFunc = simulator.PerformSSLv2Handshake
@@ -330,9 +331,8 @@ func handshake(ctx context.Context, timeout time.Duration, host, port string, cf
 	defer cancel()
 
 	target := net.JoinHostPort(host, port)
-	dialer := &net.Dialer{}
 
-	conn, err := dialer.DialContext(probeCtx, "tcp", target)
+	conn, err := dialContextFunc(probeCtx, "tcp", target)
 	if err != nil {
 		return err
 	}
