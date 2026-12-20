@@ -6,132 +6,155 @@ import (
 	"testing"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
+	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodleactive"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
-func TestCheckVulnerableWhenTLSCBCSupported(t *testing.T) {
-	old := profileBuilderFunc
-	oldOracle := oracleProbeFunc
-	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
-		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{ftls.VersionTLS12},
-			SupportedCipherSuites: map[uint16][]uint16{
-				ftls.VersionTLS12: {ftls.TLS_RSA_WITH_AES_128_CBC_SHA},
-			},
-		}, nil
+func cbcProfile() *tlsprofile.Profile {
+	return &tlsprofile.Profile{
+		Host:              "example.com",
+		Port:              "443",
+		SupportedVersions: []uint16{ftls.VersionTLS12},
+		SupportedCipherSuites: map[uint16][]uint16{
+			ftls.VersionTLS12: {ftls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
+		},
 	}
-	oracleProbeFunc = func(string, string) (bool, error) { return true, nil }
-	t.Cleanup(func() { profileBuilderFunc = old })
-	t.Cleanup(func() { oracleProbeFunc = oldOracle })
+}
+
+func TestCheckUsesPOODLETLSKindAndDetectsVulnerability(t *testing.T) {
+	oldBuilder := profileBuilderFunc
+	oldOracle := oracleProbeFunc
+	var gotKind poodleactive.OracleKind
+
+	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
+		return cbcProfile(), nil
+	}
+	oracleProbeFunc = func(_ context.Context, _, _ string, _ *tlsprofile.Profile, kind poodleactive.OracleKind) (bool, error) {
+		gotKind = kind
+
+		return true, nil
+	}
+	t.Cleanup(func() {
+		profileBuilderFunc = oldBuilder
+		oracleProbeFunc = oldOracle
+	})
 
 	var check POODLETLS
-
-	err := check.Check("example.com", "443")
-	if err != nil {
+	if err := check.Check("example.com", "443"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if check.Vulnerable != vulnerable {
-		t.Fatalf("expected vulnerable=%s, got %s", vulnerable, check.Vulnerable)
+	if gotKind != poodleactive.KindPOODLETLS {
+		t.Fatalf("expected kind %v, got %v", poodleactive.KindPOODLETLS, gotKind)
+	}
+
+	if check.Vulnerable != poodleactive.ResultVulnerable {
+		t.Fatalf("expected vulnerable=%s, got %s", poodleactive.ResultVulnerable, check.Vulnerable)
 	}
 }
 
-func TestCheckNotVulnerableWhenTLSCBCUnsupported(t *testing.T) {
-	old := profileBuilderFunc
+func TestCheckWithProfileAndContext(t *testing.T) {
 	oldOracle := oracleProbeFunc
-	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
-		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{ftls.VersionTLS13},
-		}, nil
+	var gotCtxErr error
+	oracleProbeFunc = func(ctx context.Context, _, _ string, _ *tlsprofile.Profile, kind poodleactive.OracleKind) (bool, error) {
+		gotCtxErr = ctx.Err()
+		if kind != poodleactive.KindPOODLETLS {
+			return false, errors.New("unexpected oracle kind")
+		}
+
+		return false, nil
 	}
-	oracleProbeFunc = func(string, string) (bool, error) { return true, nil }
-	t.Cleanup(func() { profileBuilderFunc = old })
 	t.Cleanup(func() { oracleProbeFunc = oldOracle })
 
-	var check POODLETLS
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
 
-	err := check.Check("example.com", "443")
-	if err != nil {
+	var check POODLETLS
+	if err := check.CheckWithProfile(ctx, cbcProfile()); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if check.Vulnerable != notVulnerable {
-		t.Fatalf("expected vulnerable=%s, got %s", notVulnerable, check.Vulnerable)
+	if !errors.Is(gotCtxErr, context.Canceled) {
+		t.Fatalf("expected canceled context to propagate, got %v", gotCtxErr)
+	}
+
+	if check.Vulnerable != poodleactive.ResultNotVulnerable {
+		t.Fatalf("expected vulnerable=%s, got %s", poodleactive.ResultNotVulnerable, check.Vulnerable)
 	}
 }
 
-func TestCheckNotVulnerableWhenOracleNotDetected(t *testing.T) {
-	old := profileBuilderFunc
+func TestCheckNotVulnerableWithoutTLSCBC(t *testing.T) {
+	oldBuilder := profileBuilderFunc
 	oldOracle := oracleProbeFunc
+	called := false
+
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
-		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{ftls.VersionTLS12},
-			SupportedCipherSuites: map[uint16][]uint16{
-				ftls.VersionTLS12: {ftls.TLS_RSA_WITH_AES_128_CBC_SHA},
-			},
-		}, nil
+		return &tlsprofile.Profile{SupportedVersions: []uint16{ftls.VersionTLS13}}, nil
 	}
-	oracleProbeFunc = func(string, string) (bool, error) { return false, nil }
-	t.Cleanup(func() { profileBuilderFunc = old })
-	t.Cleanup(func() { oracleProbeFunc = oldOracle })
+	oracleProbeFunc = func(context.Context, string, string, *tlsprofile.Profile, poodleactive.OracleKind) (bool, error) {
+		called = true
+
+		return true, nil
+	}
+	t.Cleanup(func() {
+		profileBuilderFunc = oldBuilder
+		oracleProbeFunc = oldOracle
+	})
 
 	var check POODLETLS
-
-	err := check.Check("example.com", "443")
-	if err != nil {
+	if err := check.Check("example.com", "443"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if check.Vulnerable != notVulnerable {
-		t.Fatalf("expected vulnerable=%s, got %s", notVulnerable, check.Vulnerable)
+	if called {
+		t.Fatal("expected oracle probe to be skipped when TLS CBC is unsupported")
+	}
+
+	if check.Vulnerable != poodleactive.ResultNotVulnerable {
+		t.Fatalf("expected vulnerable=%s, got %s", poodleactive.ResultNotVulnerable, check.Vulnerable)
 	}
 }
 
-func TestCheckPropagatesProfilerError(t *testing.T) {
-	old := profileBuilderFunc
-	oldOracle := oracleProbeFunc
-	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
-		return nil, errors.New("profile error")
-	}
-	oracleProbeFunc = func(string, string) (bool, error) { return true, nil }
-	t.Cleanup(func() { profileBuilderFunc = old })
-	t.Cleanup(func() { oracleProbeFunc = oldOracle })
+func TestCheckPropagatesErrors(t *testing.T) {
+	t.Run("profiler error", func(t *testing.T) {
+		oldBuilder := profileBuilderFunc
+		profileBuilderFunc = func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			return nil, errors.New("profile error")
+		}
+		t.Cleanup(func() { profileBuilderFunc = oldBuilder })
 
-	var check POODLETLS
+		var check POODLETLS
+		if err := check.CheckContext(context.Background(), "example.com", "443"); err == nil {
+			t.Fatal("expected profiler error")
+		}
 
-	err := check.Check("example.com", "443")
-	if err == nil {
-		t.Fatal("expected profiler error")
-	}
+		if check.Vulnerable != poodleactive.ResultError {
+			t.Fatalf("expected vulnerable=%s, got %s", poodleactive.ResultError, check.Vulnerable)
+		}
+	})
 
-	if check.Vulnerable != testFailed {
-		t.Fatalf("expected vulnerable=%s, got %s", testFailed, check.Vulnerable)
-	}
-}
+	t.Run("oracle error", func(t *testing.T) {
+		oldBuilder := profileBuilderFunc
+		oldOracle := oracleProbeFunc
+		profileBuilderFunc = func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			return cbcProfile(), nil
+		}
+		oracleProbeFunc = func(context.Context, string, string, *tlsprofile.Profile, poodleactive.OracleKind) (bool, error) {
+			return false, errors.New("oracle error")
+		}
+		t.Cleanup(func() {
+			profileBuilderFunc = oldBuilder
+			oracleProbeFunc = oldOracle
+		})
 
-func TestCheckPropagatesOracleError(t *testing.T) {
-	old := profileBuilderFunc
-	oldOracle := oracleProbeFunc
-	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
-		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{ftls.VersionTLS12},
-			SupportedCipherSuites: map[uint16][]uint16{
-				ftls.VersionTLS12: {ftls.TLS_RSA_WITH_AES_128_CBC_SHA},
-			},
-		}, nil
-	}
-	oracleProbeFunc = func(string, string) (bool, error) { return false, errors.New("oracle error") }
-	t.Cleanup(func() { profileBuilderFunc = old })
-	t.Cleanup(func() { oracleProbeFunc = oldOracle })
+		var check POODLETLS
+		if err := check.Check("example.com", "443"); err == nil {
+			t.Fatal("expected oracle error")
+		}
 
-	var check POODLETLS
-
-	err := check.Check("example.com", "443")
-	if err == nil {
-		t.Fatal("expected oracle probe error")
-	}
-
-	if check.Vulnerable != testFailed {
-		t.Fatalf("expected vulnerable=%s, got %s", testFailed, check.Vulnerable)
-	}
+		if check.Vulnerable != poodleactive.ResultError {
+			t.Fatalf("expected vulnerable=%s, got %s", poodleactive.ResultError, check.Vulnerable)
+		}
+	})
 }

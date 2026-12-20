@@ -163,7 +163,7 @@ func TestActiveChecksCoverage(t *testing.T) {
 
 				return check.Vulnerable, err
 			},
-			expected: "yes",
+			expected: "no",
 		},
 		{
 			name:     "zombiepoodle_on_patched_endpoint",
@@ -174,7 +174,7 @@ func TestActiveChecksCoverage(t *testing.T) {
 
 				return check.Vulnerable, err
 			},
-			expected: "yes",
+			expected: "no",
 		},
 		{
 			name:     "goldendoodle_on_patched_endpoint",
@@ -185,7 +185,7 @@ func TestActiveChecksCoverage(t *testing.T) {
 
 				return check.Vulnerable, err
 			},
-			expected: "yes",
+			expected: "no",
 		},
 		{
 			name:     "sleepingpoodle_on_patched_endpoint",
@@ -196,7 +196,7 @@ func TestActiveChecksCoverage(t *testing.T) {
 
 				return check.Vulnerable, err
 			},
-			expected: "yes",
+			expected: "no",
 		},
 		{
 			name:     "ticketbleed_on_patched_endpoint",

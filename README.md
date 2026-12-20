@@ -70,21 +70,21 @@ Checks for export RSA cipher support signals associated with FREAK-risk configur
 
 Checks for export DHE cipher support signals associated with LOGJAM-risk configurations.
 
-### POODLE (TLS) (Risk Signal)
+### POODLE (TLS) (CVE-2014-8730)
 
-Performs an active malformed-CBC-record probe after confirming TLS 1.0-1.2 CBC support, and reports vulnerable when oracle-like response differences are observed.
+Derives the TLS 1.0–1.2 session keys after handshake, sends an encrypted application-data record with a valid MAC and corrupted non-final padding bytes, and flags vulnerable when the server accepts it instead of rejecting with a decrypted fatal alert.
 
-### Zombie POODLE (Risk Signal)
+### Zombie POODLE
 
-Performs an active malformed-CBC-record probe after confirming TLS 1.0-1.2 CBC support.
+Derives session keys and sends valid-MAC/invalid-padding and invalid-MAC CBC test vectors on a clean record stream, flagging vulnerable when the server's decrypted rejection behavior for valid-MAC padding errors differs from both invalid-MAC probes.
 
-### GOLDENDOODLE (Risk Signal)
+### GOLDENDOODLE
 
-Performs an active malformed-CBC-record probe after confirming TLS 1.0-1.2 CBC support.
+Derives session keys and sends invalid-MAC CBC test vectors with valid padding, invalid non-final padding bytes, and invalid padding length, flagging vulnerable when decrypted responses leak padding validity despite an invalid MAC.
 
-### Sleeping POODLE (Risk Signal)
+### Sleeping POODLE
 
-Performs an active malformed-CBC-record probe after confirming TLS 1.0-1.2 CBC support.
+Intercepts and re-encrypts the client's TLS `Finished` handshake record with valid-MAC/invalid-padding and invalid-MAC padding test vectors to detect padding acceptance or MAC-vs-padding error side channels on the handshake record.
 
 ### Ticketbleed
 
@@ -136,10 +136,10 @@ Current APIs:
 - `crime.CRIME.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS compression negotiation.
 - `freak.FREAK.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on export RSA suite support.
 - `logjam.LOGJAM.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on export DHE suite support.
-- `poodletls.POODLETLS.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
-- `zombiepoodle.ZombiePOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
-- `goldendoodle.GOLDENDOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
-- `sleepingpoodle.SleepingPOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS 1.0-1.2 CBC prerequisite support.
+- `poodletls.POODLETLS.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active POODLE-TLS (CVE-2014-8730) probe (also provides `CheckContext` and `CheckWithProfile`).
+- `zombiepoodle.ZombiePOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active Zombie POODLE CBC oracle probe (also provides `CheckContext` and `CheckWithProfile`).
+- `goldendoodle.GOLDENDOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active GOLDENDOODLE CBC oracle probe (also provides `CheckContext` and `CheckWithProfile`).
+- `sleepingpoodle.SleepingPOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active Sleeping POODLE `Finished`-record oracle probe (also provides `CheckContext` and `CheckWithProfile`).
 - `ticketbleed.Ticketbleed.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on active SessionTicket extension inspection.
 - `clientreneg.ClientInitiatedRenegotiation.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active second-ClientHello probe.
 - `robot.ROBOT.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on valid-vs-invalid RSA pre-master probe behavior.

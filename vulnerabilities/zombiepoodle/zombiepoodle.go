@@ -2,66 +2,37 @@ package zombiepoodle
 
 import (
 	"context"
-	"time"
 
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodleactive"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodlecommon"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
-const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-)
+// profileBuilderFunc and oracleProbeFunc are package-level for deterministic tests.
+var profileBuilderFunc poodleactive.ProfileBuilderFunc
+var oracleProbeFunc poodleactive.VariantProbeFunc
 
-// profileBuilderFunc is package-level for deterministic tests.
-var profileBuilderFunc = buildProfile
-var oracleProbeFunc = poodleactive.CheckPaddingOracle
-
-// ZombiePOODLE checks for the Zombie POODLE risk signal.
+// ZombiePOODLE checks for the Zombie POODLE CBC padding oracle.
 type ZombiePOODLE struct {
 	Vulnerable string `json:"vulnerable"`
 }
 
-// Check reports vulnerable when TLS 1.0-1.2 CBC support is present.
+// Check probes for Zombie POODLE (valid-MAC padding error distinguishable from bad-MAC errors).
 func (z *ZombiePOODLE) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	profile, err := profileBuilderFunc(ctx, host, port)
-	if err != nil {
-		z.Vulnerable = testFailed
-
-		return err
-	}
-
-	if poodlecommon.HasTLSCBCSupport(profile) {
-		detected, probeErr := oracleProbeFunc(host, port)
-		if probeErr != nil {
-			z.Vulnerable = testFailed
-
-			return probeErr
-		}
-
-		if detected {
-			z.Vulnerable = vulnerable
-
-			return nil
-		}
-
-		z.Vulnerable = notVulnerable
-
-		return nil
-	}
-
-	z.Vulnerable = notVulnerable
-
-	return nil
+	return z.CheckContext(context.Background(), host, port)
 }
 
-func buildProfile(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
-	profiler := tlsprofile.NewProfiler()
+// CheckContext probes for Zombie POODLE using ctx for cancellation and deadlines.
+func (z *ZombiePOODLE) CheckContext(ctx context.Context, host, port string) error {
+	result, err := poodleactive.RunCheck(ctx, host, port, poodleactive.KindZombiePOODLE, profileBuilderFunc, oracleProbeFunc)
+	z.Vulnerable = result
 
-	return profiler.Build(ctx, host, port)
+	return err
+}
+
+// CheckWithProfile evaluates profile and probes for Zombie POODLE if TLS 1.0-1.2 CBC is supported.
+func (z *ZombiePOODLE) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
+	result, err := poodleactive.RunCheckWithProfile(ctx, profile, poodleactive.KindZombiePOODLE, oracleProbeFunc)
+	z.Vulnerable = result
+
+	return err
 }

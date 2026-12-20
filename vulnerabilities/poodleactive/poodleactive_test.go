@@ -3,6 +3,10 @@ package poodleactive
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -13,28 +17,31 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"strings"
 	"sync"
-	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/jsandas/tls-simulator/ftls"
+	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
 var (
-	testCertOnce sync.Once
-	testCert     tls.Certificate
-	testCertErr  error
+	testRSACertOnce   sync.Once
+	testRSACert       tls.Certificate
+	testRSACertErr    error
+	testECDSACertOnce sync.Once
+	testECDSACert     tls.Certificate
+	testECDSACertErr  error
 )
 
 func newSelfSignedRSACert(t *testing.T) tls.Certificate {
 	t.Helper()
 
-	testCertOnce.Do(func() {
+	testRSACertOnce.Do(func() {
 		key, err := rsa.GenerateKey(rand.Reader, 2048)
 		if err != nil {
-			testCertErr = err
+			testRSACertErr = err
+
 			return
 		}
 
@@ -47,21 +54,60 @@ func newSelfSignedRSACert(t *testing.T) tls.Certificate {
 
 		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 		if err != nil {
-			testCertErr = err
+			testRSACertErr = err
+
 			return
 		}
 
-		testCert = tls.Certificate{
+		testRSACert = tls.Certificate{
 			Certificate: [][]byte{der},
 			PrivateKey:  key,
 		}
 	})
 
-	if testCertErr != nil {
-		t.Fatalf("failed to generate test certificate: %v", testCertErr)
+	if testRSACertErr != nil {
+		t.Fatalf("failed to generate RSA test certificate: %v", testRSACertErr)
 	}
 
-	return testCert
+	return testRSACert
+}
+
+func newSelfSignedECDSACert(t *testing.T) tls.Certificate {
+	t.Helper()
+
+	testECDSACertOnce.Do(func() {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			testECDSACertErr = err
+
+			return
+		}
+
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: "poodleactive-ecdsa.example.com"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+		}
+
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			testECDSACertErr = err
+
+			return
+		}
+
+		testECDSACert = tls.Certificate{
+			Certificate: [][]byte{der},
+			PrivateKey:  key,
+		}
+	})
+
+	if testECDSACertErr != nil {
+		t.Fatalf("failed to generate ECDSA test certificate: %v", testECDSACertErr)
+	}
+
+	return testECDSACert
 }
 
 type timeoutErr struct{}
@@ -70,23 +116,14 @@ func (timeoutErr) Error() string   { return "i/o timeout" }
 func (timeoutErr) Timeout() bool   { return true }
 func (timeoutErr) Temporary() bool { return false }
 
-type nonTimeoutNetErr struct{}
-
-func (nonTimeoutNetErr) Error() string   { return "non-timeout network error" }
-func (nonTimeoutNetErr) Timeout() bool   { return false }
-func (nonTimeoutNetErr) Temporary() bool { return false }
-
 type dummyAddr string
 
 func (d dummyAddr) Network() string { return "pipe" }
 func (d dummyAddr) String() string  { return string(d) }
 
 type stubConn struct {
-	reader           io.Reader
-	readErr          error
-	writeErr         error
-	setReadDeadline  func(time.Time) error
-	setWriteDeadline func(time.Time) error
+	reader  io.Reader
+	readErr error
 }
 
 func (c *stubConn) Read(p []byte) (int, error) {
@@ -101,691 +138,850 @@ func (c *stubConn) Read(p []byte) (int, error) {
 	return c.reader.Read(p)
 }
 
-func (c *stubConn) Write(p []byte) (int, error) {
-	if c.writeErr != nil {
-		return 0, c.writeErr
+func (c *stubConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c *stubConn) Close() error                     { return nil }
+func (c *stubConn) LocalAddr() net.Addr              { return dummyAddr("local") }
+func (c *stubConn) RemoteAddr() net.Addr             { return dummyAddr("remote") }
+func (c *stubConn) SetDeadline(time.Time) error      { return nil }
+func (c *stubConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *stubConn) SetWriteDeadline(time.Time) error { return nil }
+
+func noopStartTLS(context.Context, net.Conn, string) error { return nil }
+
+func TestCBCRecordLayerRoundTripAndVectors(t *testing.T) {
+	cases := []struct {
+		name    string
+		version uint16
+		suite   uint16
+	}{
+		{"tls12_aes128_sha", tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
+		{"tls12_aes128_sha256", tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256},
+		{"tls12_aes256_sha", tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA},
+		{"tls12_3des_sha", tls.VersionTLS12, tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA},
+		{"tls11_aes128_sha", tls.VersionTLS11, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
+		{"tls10_aes128_sha", tls.VersionTLS10, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
 	}
 
-	return len(p), nil
+	masterSecret := bytes.Repeat([]byte{0x42}, 48)
+	clientRandom := bytes.Repeat([]byte{0x11}, 32)
+	serverRandom := bytes.Repeat([]byte{0x22}, 32)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clientSess, err := newCBCSession(tc.version, tc.suite, masterSecret, clientRandom, serverRandom)
+			if err != nil {
+				t.Fatalf("newCBCSession client failed: %v", err)
+			}
+
+			inspectorSess, err := newCBCSession(tc.version, tc.suite, masterSecret, clientRandom, serverRandom)
+			if err != nil {
+				t.Fatalf("newCBCSession inspector failed: %v", err)
+			}
+
+			// Encrypt and decrypt two consecutive valid records to verify seq & TLS 1.0 IV chaining.
+			for i, msg := range [][]byte{[]byte("first record"), []byte("GET / HTTP/1.0\r\n\r\n")} {
+				rec, encErr := clientSess.encryptRecord(tlsRecordTypeApplicationData, msg, VectorValid)
+				if encErr != nil {
+					t.Fatalf("encrypt valid record %d failed: %v", i, encErr)
+				}
+
+				got, decErr := inspectorSess.decryptClientRecord(rec[0], rec[5:])
+				if decErr != nil {
+					t.Fatalf("decrypt valid record %d failed: %v", i, decErr)
+				}
+
+				if !bytes.Equal(got, msg) {
+					t.Fatalf("round-trip mismatch: got %q, want %q", got, msg)
+				}
+			}
+
+			vectors := []struct {
+				vec     ProbeVector
+				wantPad bool
+				wantMAC bool
+			}{
+				{VectorValid, true, true},
+				{VectorValidMACInvalidPadBytes, false, true},
+				{VectorInvalidMACValidPad, true, false},
+				{VectorInvalidMACInvalidPadBytes, false, false},
+				{VectorInvalidMACInvalidPadLen, false, false},
+			}
+
+			for _, v := range vectors {
+				enc, err := newCBCSession(tc.version, tc.suite, masterSecret, clientRandom, serverRandom)
+				if err != nil {
+					t.Fatalf("newCBCSession enc failed: %v", err)
+				}
+
+				dec, err := newCBCSession(tc.version, tc.suite, masterSecret, clientRandom, serverRandom)
+				if err != nil {
+					t.Fatalf("newCBCSession dec failed: %v", err)
+				}
+
+				rec, err := enc.encryptRecord(tlsRecordTypeApplicationData, []byte("GET / HTTP/1.0\r\n\r\n"), v.vec)
+				if err != nil {
+					t.Fatalf("encrypt vector %d failed: %v", v.vec, err)
+				}
+
+				res := inspectClientCBCRecord(t, dec, rec[0], rec[5:])
+				if res.validPad != v.wantPad || res.validMAC != v.wantMAC {
+					t.Fatalf("vector %d: got (pad=%v, mac=%v), want (pad=%v, mac=%v)",
+						v.vec, res.validPad, res.validMAC, v.wantPad, v.wantMAC)
+				}
+			}
+		})
+	}
 }
 
-func (c *stubConn) Close() error         { return nil }
-func (c *stubConn) LocalAddr() net.Addr  { return dummyAddr("local") }
-func (c *stubConn) RemoteAddr() net.Addr { return dummyAddr("remote") }
-func (c *stubConn) SetDeadline(t time.Time) error {
-	if err := c.SetReadDeadline(t); err != nil {
-		return err
+func TestRealPatchedGoTLSServer(t *testing.T) {
+	rsaCert := newSelfSignedRSACert(t)
+	ecdsaCert := newSelfSignedECDSACert(t)
+
+	cases := []struct {
+		name    string
+		version uint16
+		suite   uint16
+		cert    tls.Certificate
+	}{
+		{"tls12_ecdhe_rsa_aes128_sha", tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, rsaCert},
+		{"tls12_ecdhe_rsa_aes128_sha256", tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256, rsaCert},
+		{"tls12_ecdhe_ecdsa_aes256_sha", tls.VersionTLS12, tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA, ecdsaCert},
+		{"tls12_rsa_aes128_sha", tls.VersionTLS12, tls.TLS_RSA_WITH_AES_128_CBC_SHA, rsaCert},
+		{"tls12_rsa_3des_sha", tls.VersionTLS12, tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA, rsaCert},
+		{"tls11_ecdhe_rsa_aes128_sha", tls.VersionTLS11, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, rsaCert},
+		{"tls10_ecdhe_rsa_aes128_sha", tls.VersionTLS10, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, rsaCert},
 	}
 
-	return c.SetWriteDeadline(t)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srvCfg := &tls.Config{
+				Certificates: []tls.Certificate{tc.cert},
+				MinVersion:   tc.version,
+				MaxVersion:   tc.version,
+				CipherSuites: []uint16{tc.suite},
+			}
+
+			var wg sync.WaitGroup
+			t.Cleanup(wg.Wait)
+
+			prober := &Prober{
+				StartTLS:    noopStartTLS,
+				Timeout:     5 * time.Second,
+				ReadTimeout: 1 * time.Second,
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					clientConn, serverConn := net.Pipe()
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						defer serverConn.Close()
+
+						_ = serverConn.SetDeadline(time.Now().Add(4 * time.Second))
+						srv := tls.Server(serverConn, srvCfg)
+						if err := srv.Handshake(); err != nil {
+							return
+						}
+
+						buf := make([]byte, 1024)
+						_, _ = srv.Read(buf)
+					}()
+
+					return clientConn, nil
+				},
+			}
+
+			target := probeTarget{version: tc.version, cipherSuites: []uint16{tc.suite}}
+			behavior, pinned, err := prober.runAppDataProbe(context.Background(), "127.0.0.1", "443", target, VectorInvalidMACValidPad)
+			if err != nil {
+				t.Fatalf("runAppDataProbe failed: %v", err)
+			}
+
+			if !behavior.AlertDecrypted || behavior.RecordType != tlsRecordTypeAlert || behavior.AlertLevel != alertLevelFatal || behavior.AlertDescription != 20 {
+				t.Fatalf("expected decrypted fatal bad_record_mac (2:20), got %+v", behavior)
+			}
+
+			if pinned.version != tc.version || len(pinned.cipherSuites) != 1 || pinned.cipherSuites[0] != tc.suite {
+				t.Fatalf("unexpected pinned target: %+v", pinned)
+			}
+
+			profile := &tlsprofile.Profile{
+				Host:              "127.0.0.1",
+				Port:              "443",
+				SupportedVersions: []uint16{tc.version},
+				SupportedCipherSuites: map[uint16][]uint16{
+					tc.version: {tc.suite},
+				},
+			}
+
+			for _, kind := range []OracleKind{KindPOODLETLS, KindZombiePOODLE, KindGOLDENDOODLE, KindSleepingPOODLE} {
+				detected, checkErr := prober.CheckVariant(context.Background(), "127.0.0.1", "443", profile, kind)
+				if checkErr != nil {
+					t.Fatalf("%s check failed: %v", kind, checkErr)
+				}
+
+				if detected {
+					t.Fatalf("%s falsely flagged patched Go crypto/tls.Server as vulnerable", kind)
+				}
+			}
+		})
+	}
 }
 
-func (c *stubConn) SetReadDeadline(t time.Time) error {
-	if c.setReadDeadline != nil {
-		return c.setReadDeadline(t)
+type simServerMode int
+
+const (
+	modePatched simServerMode = iota
+	modePOODLETLS
+	modeZombiePOODLE
+	modeGOLDENDOODLE
+	modeSleepingPOODLEAlert
+	modeSleepingPOODLEAccept
+	modePOODLETLSSilent
+)
+
+func TestOracleClassificationMatrix(t *testing.T) {
+	modes := []struct {
+		name string
+		mode simServerMode
+		want map[OracleKind]bool
+	}{
+		{
+			name: "patched",
+			mode: modePatched,
+			want: map[OracleKind]bool{
+				KindPOODLETLS:      false,
+				KindZombiePOODLE:   false,
+				KindGOLDENDOODLE:   false,
+				KindSleepingPOODLE: false,
+			},
+		},
+		{
+			name: "poodle_tls",
+			mode: modePOODLETLS,
+			want: map[OracleKind]bool{
+				KindPOODLETLS:      true,
+				KindZombiePOODLE:   false,
+				KindGOLDENDOODLE:   false,
+				KindSleepingPOODLE: false,
+			},
+		},
+		{
+			name: "zombie_poodle",
+			mode: modeZombiePOODLE,
+			want: map[OracleKind]bool{
+				KindPOODLETLS:      false,
+				KindZombiePOODLE:   true,
+				KindGOLDENDOODLE:   false,
+				KindSleepingPOODLE: false,
+			},
+		},
+		{
+			name: "golden_doodle",
+			mode: modeGOLDENDOODLE,
+			want: map[OracleKind]bool{
+				KindPOODLETLS:      false,
+				KindZombiePOODLE:   false,
+				KindGOLDENDOODLE:   true,
+				KindSleepingPOODLE: false,
+			},
+		},
+		{
+			name: "sleeping_poodle_alert",
+			mode: modeSleepingPOODLEAlert,
+			want: map[OracleKind]bool{
+				KindPOODLETLS:      false,
+				KindZombiePOODLE:   false,
+				KindGOLDENDOODLE:   false,
+				KindSleepingPOODLE: true,
+			},
+		},
+		{
+			name: "sleeping_poodle_accept",
+			mode: modeSleepingPOODLEAccept,
+			want: map[OracleKind]bool{
+				KindPOODLETLS:      false,
+				KindZombiePOODLE:   false,
+				KindGOLDENDOODLE:   false,
+				KindSleepingPOODLE: true,
+			},
+		},
+		{
+			name: "poodle_tls_silent_non_http",
+			mode: modePOODLETLSSilent,
+			want: map[OracleKind]bool{
+				KindPOODLETLS:      true,
+				KindZombiePOODLE:   false,
+				KindGOLDENDOODLE:   false,
+				KindSleepingPOODLE: false,
+			},
+		},
 	}
 
-	return nil
-}
-
-func (c *stubConn) SetWriteDeadline(t time.Time) error {
-	if c.setWriteDeadline != nil {
-		return c.setWriteDeadline(t)
+	cert := newSelfSignedRSACert(t)
+	profile := &tlsprofile.Profile{
+		Host:              "127.0.0.1",
+		Port:              "443",
+		SupportedVersions: []uint16{tls.VersionTLS12},
+		SupportedCipherSuites: map[uint16][]uint16{
+			tls.VersionTLS12: {tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
+		},
 	}
 
-	return nil
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			var wg sync.WaitGroup
+			t.Cleanup(wg.Wait)
+
+			prober := &Prober{
+				StartTLS:    noopStartTLS,
+				Timeout:     5 * time.Second,
+				ReadTimeout: 150 * time.Millisecond,
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					clientConn, serverConn := net.Pipe()
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						defer serverConn.Close()
+						serveSimulatedCBCServer(t, serverConn, cert, tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, tc.mode)
+					}()
+
+					return clientConn, nil
+				},
+			}
+
+			for _, kind := range []OracleKind{KindPOODLETLS, KindZombiePOODLE, KindGOLDENDOODLE, KindSleepingPOODLE} {
+				got, err := prober.CheckVariant(context.Background(), "127.0.0.1", "443", profile, kind)
+				if err != nil {
+					t.Fatalf("%s failed: %v", kind, err)
+				}
+
+				if got != tc.want[kind] {
+					t.Fatalf("mode %s, kind %s: got %v, want %v", tc.name, kind, got, tc.want[kind])
+				}
+			}
+		})
+	}
 }
 
-type wrappingConn struct {
+func TestReadServerBehaviorErrorsAndClassification(t *testing.T) {
+	t.Run("timeout", func(t *testing.T) {
+		got, err := readServerBehavior(&stubConn{readErr: timeoutErr{}}, nil, false)
+		if err != nil || !got.TimedOut {
+			t.Fatalf("expected timeout behavior, got (%+v, %v)", got, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"eof", io.EOF},
+		{"unexpected_eof", io.ErrUnexpectedEOF},
+		{"conn_reset", syscall.ECONNRESET},
+		{"epipe", syscall.EPIPE},
+		{"net_closed", net.ErrClosed},
+		{"op_err_reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}},
+	} {
+		t.Run("closed_"+tc.name, func(t *testing.T) {
+			got, err := readServerBehavior(&stubConn{readErr: tc.err}, nil, false)
+			if err != nil || !got.ConnectionClosed {
+				t.Fatalf("expected closed behavior for %s, got (%+v, %v)", tc.name, got, err)
+			}
+		})
+	}
+
+	t.Run("undecryptable_encrypted_alert_errors", func(t *testing.T) {
+		masterSecret := bytes.Repeat([]byte{0x01}, 48)
+		clientRandom := bytes.Repeat([]byte{0x02}, 32)
+		serverRandom := bytes.Repeat([]byte{0x03}, 32)
+		sess, err := newCBCSession(tls.VersionTLS12, tls.TLS_RSA_WITH_AES_128_CBC_SHA, masterSecret, clientRandom, serverRandom)
+		if err != nil {
+			t.Fatalf("newCBCSession failed: %v", err)
+		}
+
+		// Craft an encrypted alert record with bogus ciphertext (>= 32 bytes) so it cannot be treated as plaintext.
+		bogusPayload := bytes.Repeat([]byte{0xab}, 48)
+		rec := tlsRecord(tlsRecordTypeAlert, tls.VersionTLS12, bogusPayload)
+		if _, err := readServerBehavior(&stubConn{reader: bytes.NewReader(rec)}, sess, true); err == nil {
+			t.Fatal("expected error when encrypted alert cannot be decrypted")
+		}
+	})
+}
+
+func TestContextCancellationAndDialErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	prober := &Prober{
+		StartTLS: noopStartTLS,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("should not dial canceled ctx")
+		},
+	}
+
+	if _, err := prober.CheckPOODLETLS(ctx, "127.0.0.1", "443", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	dialErr := errors.New("dial boom")
+	prober2 := &Prober{
+		StartTLS: noopStartTLS,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, dialErr
+		},
+	}
+
+	if _, err := prober2.CheckGOLDENDOODLE(context.Background(), "127.0.0.1", "443", nil); !errors.Is(err, dialErr) {
+		t.Fatalf("expected dial error, got %v", err)
+	}
+
+	startTLSErr := errors.New("starttls boom")
+	prober3 := &Prober{
+		StartTLS: func(context.Context, net.Conn, string) error {
+			return startTLSErr
+		},
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return &stubConn{}, nil
+		},
+	}
+
+	if _, err := prober3.CheckZombiePOODLE(context.Background(), "127.0.0.1", "443", nil); !errors.Is(err, startTLSErr) {
+		t.Fatalf("expected starttls error, got %v", err)
+	}
+}
+
+func TestSelectProbeTargetsAndHelpers(t *testing.T) {
+	profile := &tlsprofile.Profile{
+		SupportedVersions: []uint16{tls.VersionTLS12},
+		SupportedCipherSuites: map[uint16][]uint16{
+			tls.VersionTLS12: {tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA},
+		},
+	}
+
+	targets := selectProbeTargets(profile)
+	if len(targets) != 1 || targets[0].version != tls.VersionTLS12 ||
+		len(targets[0].cipherSuites) != 1 || targets[0].cipherSuites[0] != tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA {
+		t.Fatalf("unexpected matched targets: %+v", targets)
+	}
+
+	// Non-Go suite in profile falls back to Go-supported CBC suites for that version.
+	dheOnly := &tlsprofile.Profile{
+		SupportedVersions: []uint16{tls.VersionTLS12},
+		SupportedCipherSuites: map[uint16][]uint16{
+			tls.VersionTLS12: {0x0033},
+		},
+	}
+
+	fallbackTargets := selectProbeTargets(dheOnly)
+	if len(fallbackTargets) != 1 || len(fallbackTargets[0].cipherSuites) == 0 {
+		t.Fatalf("expected Go CBC fallback targets, got %+v", fallbackTargets)
+	}
+
+	if serverNameFromHost("127.0.0.1") != "" || serverNameFromHost("::1") != "" || serverNameFromHost("example.com") != "example.com" {
+		t.Fatal("unexpected serverNameFromHost results")
+	}
+
+	if KindPOODLETLS.String() == "" || KindZombiePOODLE.String() == "" || KindGOLDENDOODLE.String() == "" || KindSleepingPOODLE.String() == "" {
+		t.Fatal("expected non-empty OracleKind strings")
+	}
+}
+
+type recordInspection struct {
+	validPad bool
+	validMAC bool
+}
+
+func inspectClientCBCRecord(t *testing.T, sess *cbcSession, recType uint8, payload []byte) recordInspection {
+	t.Helper()
+
+	return inspectClientCBCRecordNoT(sess, recType, payload)
+}
+
+func inspectClientCBCRecordNoT(sess *cbcSession, recType uint8, payload []byte) recordInspection {
+
+	blockSize := sess.spec.blockSize
+	var iv []byte
+	var ct []byte
+	if sess.version == tls.VersionTLS10 {
+		iv = sess.clientIV
+		ct = payload
+	} else {
+		iv = payload[:blockSize]
+		ct = payload[blockSize:]
+	}
+
+	pt := make([]byte, len(ct))
+	cipher.NewCBCDecrypter(sess.clientBlock, iv).CryptBlocks(pt, ct)
+
+	padLen := int(pt[len(pt)-1])
+	padTotal := padLen + 1
+	validPad := padTotal+sess.spec.macLen <= len(pt)
+	if validPad {
+		padStart := len(pt) - padTotal
+		for _, b := range pt[padStart:] {
+			if b != byte(padLen) {
+				validPad = false
+
+				break
+			}
+		}
+	}
+
+	// For non-final padding byte corruption, padLen itself is valid so we can still verify the MAC.
+	validMAC := false
+	if padTotal+sess.spec.macLen <= len(pt) {
+		padStart := len(pt) - padTotal
+		contentEnd := padStart - sess.spec.macLen
+		content := pt[:contentEnd]
+		gotMAC := pt[contentEnd:padStart]
+		wantMAC, err := sess.computeMAC(sess.clientMACKey, sess.clientSeq, recType, sess.version, content)
+		if err == nil && hmac.Equal(gotMAC, wantMAC) {
+			validMAC = true
+		}
+	}
+
+	return recordInspection{validPad: validPad, validMAC: validMAC}
+}
+
+type serverTapConn struct {
 	net.Conn
-	writeCalls      int
-	failWriteOnCall int
-	writeErr        error
-	writeDLCalls    int
-	failWriteDLOn   int
-	writeDLErr      error
-	readDLCalls     int
-	failReadDLOn    int
-	readDLErr       error
+	version             uint16
+	suite               uint16
+	keyLog              *lockedBuffer
+	serverRandom        []byte
+	clientEncrypted     bool
+	serverEncrypted     bool
+	clientSeq           uint64
+	serverSeq           uint64
+	clientRecordBuf     []byte
+	serverRecordBuf     []byte
+	serverHandshakeBuf  []byte
+	interceptFinished   bool
+	finishedIntercepted bool
+	capturedFinishedRec []byte
+	capturedFinishedTyp uint8
+	onBadFinished       func(insp recordInspection)
 }
 
-func (c *wrappingConn) Write(p []byte) (int, error) {
-	c.writeCalls++
-	if c.failWriteOnCall > 0 && c.writeCalls == c.failWriteOnCall {
-		return 0, c.writeErr
+func (c *serverTapConn) Read(p []byte) (int, error) {
+	if c.interceptFinished {
+		if len(c.clientRecordBuf) < 5 {
+			tmp := make([]byte, 4096)
+			n, err := c.Conn.Read(tmp)
+			if n > 0 {
+				c.clientRecordBuf = append(c.clientRecordBuf, tmp[:n]...)
+			}
+			if err != nil && len(c.clientRecordBuf) < 5 {
+				return 0, err
+			}
+		}
+
+		if c.clientEncrypted && len(c.clientRecordBuf) >= 5 {
+			recType := c.clientRecordBuf[0]
+			length := int(binary.BigEndian.Uint16(c.clientRecordBuf[3:5]))
+			recTotal := 5 + length
+			for len(c.clientRecordBuf) < recTotal {
+				tmp := make([]byte, 4096)
+				n, err := c.Conn.Read(tmp)
+				if n > 0 {
+					c.clientRecordBuf = append(c.clientRecordBuf, tmp[:n]...)
+				}
+				if err != nil && len(c.clientRecordBuf) < recTotal {
+					return 0, err
+				}
+			}
+
+			recBody := append([]byte(nil), c.clientRecordBuf[5:recTotal]...)
+			if c.onBadFinished != nil && c.keyLog != nil {
+				clientRandom, masterSecret, parseErr := parseKeyLogMasterSecret(c.keyLog.Bytes())
+				if parseErr == nil {
+					sess, sessErr := newCBCSession(c.version, c.suite, masterSecret, clientRandom, c.serverRandom)
+					if sessErr == nil {
+						insp := inspectClientCBCRecordNoT(sess, recType, recBody)
+						if insp.validMAC && insp.validPad {
+							// Valid ClientFinished: let real crypto/tls.Server complete the handshake.
+							c.interceptFinished = false
+							c.clientSeq++
+							n := copy(p, c.clientRecordBuf[:recTotal])
+							c.clientRecordBuf = c.clientRecordBuf[n:]
+
+							return n, nil
+						}
+					}
+				}
+			}
+
+			c.capturedFinishedTyp = recType
+			c.capturedFinishedRec = recBody
+			c.clientRecordBuf = c.clientRecordBuf[recTotal:]
+			c.finishedIntercepted = true
+
+			return 0, errFinishedIntercepted
+		}
+
+		if len(c.clientRecordBuf) >= 5 {
+			recType := c.clientRecordBuf[0]
+			length := int(binary.BigEndian.Uint16(c.clientRecordBuf[3:5]))
+			recTotal := 5 + length
+			if len(c.clientRecordBuf) >= recTotal {
+				n := copy(p, c.clientRecordBuf[:recTotal])
+				if n == recTotal && recType == tlsRecordTypeChangeCipherSpec {
+					c.clientEncrypted = true
+				}
+				c.clientRecordBuf = c.clientRecordBuf[n:]
+
+				return n, nil
+			}
+		}
+
+		n := copy(p, c.clientRecordBuf)
+		c.clientRecordBuf = c.clientRecordBuf[n:]
+
+		return n, nil
+	}
+
+	if len(c.clientRecordBuf) > 0 {
+		n := copy(p, c.clientRecordBuf)
+		c.clientRecordBuf = c.clientRecordBuf[n:]
+
+		return n, nil
+	}
+
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.clientRecordBuf = append(c.clientRecordBuf, p[:n]...)
+		for len(c.clientRecordBuf) >= 5 {
+			recType := c.clientRecordBuf[0]
+			length := int(binary.BigEndian.Uint16(c.clientRecordBuf[3:5]))
+			recTotal := 5 + length
+			if len(c.clientRecordBuf) < recTotal {
+				break
+			}
+
+			if !c.clientEncrypted {
+				if recType == tlsRecordTypeChangeCipherSpec {
+					c.clientEncrypted = true
+				}
+			} else {
+				c.clientSeq++
+			}
+
+			c.clientRecordBuf = c.clientRecordBuf[recTotal:]
+		}
+	}
+
+	return n, err
+}
+
+func (c *serverTapConn) Write(p []byte) (int, error) {
+	c.serverRecordBuf = append(c.serverRecordBuf, p...)
+	for len(c.serverRecordBuf) >= 5 {
+		recType := c.serverRecordBuf[0]
+		length := int(binary.BigEndian.Uint16(c.serverRecordBuf[3:5]))
+		recTotal := 5 + length
+		if len(c.serverRecordBuf) < recTotal {
+			break
+		}
+
+		recBody := c.serverRecordBuf[5:recTotal]
+		if !c.serverEncrypted {
+			switch recType {
+			case tlsRecordTypeHandshake:
+				c.serverHandshakeBuf = append(c.serverHandshakeBuf, recBody...)
+				for len(c.serverHandshakeBuf) >= 4 {
+					msgType := c.serverHandshakeBuf[0]
+					msgLen := int(c.serverHandshakeBuf[1])<<16 | int(c.serverHandshakeBuf[2])<<8 | int(c.serverHandshakeBuf[3])
+					msgTotal := 4 + msgLen
+					if len(c.serverHandshakeBuf) < msgTotal {
+						break
+					}
+
+					body := c.serverHandshakeBuf[4:msgTotal]
+					if msgType == tlsHandshakeTypeServerHello && len(body) >= 34 {
+						c.serverRandom = append([]byte(nil), body[2:34]...)
+					}
+
+					c.serverHandshakeBuf = c.serverHandshakeBuf[msgTotal:]
+				}
+			case tlsRecordTypeChangeCipherSpec:
+				c.serverEncrypted = true
+			}
+		} else {
+			c.serverSeq++
+		}
+
+		c.serverRecordBuf = c.serverRecordBuf[recTotal:]
 	}
 
 	return c.Conn.Write(p)
 }
 
-func (c *wrappingConn) SetWriteDeadline(t time.Time) error {
-	c.writeDLCalls++
-	if c.failWriteDLOn > 0 && c.writeDLCalls == c.failWriteDLOn {
-		return c.writeDLErr
-	}
-
-	return c.Conn.SetWriteDeadline(t)
-}
-
-func (c *wrappingConn) SetReadDeadline(t time.Time) error {
-	c.readDLCalls++
-	if c.failReadDLOn > 0 && c.readDLCalls == c.failReadDLOn {
-		return c.readDLErr
-	}
-
-	return c.Conn.SetReadDeadline(t)
-}
-
-func stubNoopStartTLS(t *testing.T) {
+func serveSimulatedCBCServer(
+	t *testing.T,
+	rawConn net.Conn,
+	cert tls.Certificate,
+	version, suite uint16,
+	mode simServerMode,
+) {
 	t.Helper()
 
-	old := startTLSFunc
-	startTLSFunc = func(context.Context, net.Conn, string) error {
-		return nil
+	_ = rawConn.SetDeadline(time.Now().Add(4 * time.Second))
+	var keyLog lockedBuffer
+	interceptFin := mode == modeSleepingPOODLEAlert || mode == modeSleepingPOODLEAccept
+	tap := &serverTapConn{
+		Conn:              rawConn,
+		version:           version,
+		suite:             suite,
+		keyLog:            &keyLog,
+		interceptFinished: interceptFin,
+		onBadFinished:     func(recordInspection) {},
 	}
-	t.Cleanup(func() { startTLSFunc = old })
-}
 
-func newTestTLSServerConfig(t *testing.T) *tls.Config {
-	t.Helper()
+	srv := tls.Server(tap, &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   version,
+		MaxVersion:   version,
+		CipherSuites: []uint16{suite},
+		KeyLogWriter: &keyLog,
+	})
 
-	return &tls.Config{
-		Certificates: []tls.Certificate{newSelfSignedRSACert(t)},
-		MinVersion:   ftls.VersionTLS12,
-		MaxVersion:   ftls.VersionTLS12,
-		CipherSuites: []uint16{ftls.TLS_RSA_WITH_AES_128_CBC_SHA},
+	err := srv.Handshake()
+	if tap.finishedIntercepted {
+
+		clientRandom, masterSecret, parseErr := parseKeyLogMasterSecret(keyLog.Bytes())
+		if parseErr != nil {
+			return
+		}
+
+		sess, sessErr := newCBCSession(version, suite, masterSecret, clientRandom, tap.serverRandom)
+		if sessErr != nil {
+			return
+		}
+
+		insp := inspectClientCBCRecord(t, sess, tap.capturedFinishedTyp, tap.capturedFinishedRec)
+		if mode == modeSleepingPOODLEAccept && insp.validMAC && !insp.validPad {
+			_, _ = rawConn.Write(tlsRecord(tlsRecordTypeChangeCipherSpec, version, []byte{0x01}))
+
+			return
+		}
+
+		if mode == modeSleepingPOODLEAlert && !insp.validPad {
+			_, _ = rawConn.Write(tlsRecord(tlsRecordTypeAlert, version, []byte{alertLevelFatal, 21}))
+
+			return
+		}
+
+		_, _ = rawConn.Write(tlsRecord(tlsRecordTypeAlert, version, []byte{alertLevelFatal, 20}))
+
+		return
 	}
-}
 
-func TestExtractLastApplicationDataRecord(t *testing.T) {
-	first := tlsRecord(0x17, []byte{0x01, 0x02})
-	second := tlsRecord(0x17, []byte{0x03, 0x04, 0x05})
-	alert := tlsRecord(0x15, []byte{0x02, 0x14})
-
-	data := append(first, alert...)
-	data = append(data, second...)
-
-	got, err := extractLastApplicationDataRecord(data)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		return
 	}
 
-	if len(got) != len(second) {
-		t.Fatalf("expected last app record length %d, got %d", len(second), len(got))
-	}
-}
-
-func TestExtractLastApplicationDataRecordErrors(t *testing.T) {
-	tests := []struct {
-		name string
-		data []byte
-	}{
-		{
-			name: "empty input",
-			data: nil,
-		},
-		{
-			name: "only alert record",
-			data: tlsRecord(0x15, []byte{0x02, 0x14}),
-		},
-		{
-			name: "truncated record",
-			data: []byte{0x17, 0x03, 0x03, 0x00, 0x10, 0x01, 0x02},
-		},
+	header := make([]byte, 5)
+	if _, err := io.ReadFull(rawConn, header); err != nil {
+		return
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := extractLastApplicationDataRecord(tc.data); err == nil {
-				t.Fatalf("expected error for %s", tc.name)
-			}
-		})
+	length := int(binary.BigEndian.Uint16(header[3:5]))
+	body := make([]byte, length)
+	if _, err := io.ReadFull(rawConn, body); err != nil {
+		return
 	}
-}
 
-func TestMutateRecord(t *testing.T) {
-	record := tlsRecord(0x17, []byte{0x10, 0x11, 0x12, 0x13})
-
-	macMutated, err := mutateRecord(record, mutateMACArea)
+	clientRandom, masterSecret, err := parseKeyLogMasterSecret(keyLog.Bytes())
 	if err != nil {
-		t.Fatalf("unexpected error mutating MAC area: %v", err)
+		return
 	}
 
-	if macMutated[5] == record[5] {
-		t.Fatal("expected first payload byte to be mutated")
-	}
-
-	paddingMutated, err := mutateRecord(record, mutatePaddingArea)
+	sess, err := newCBCSession(version, suite, masterSecret, clientRandom, tap.serverRandom)
 	if err != nil {
-		t.Fatalf("unexpected error mutating padding area: %v", err)
+		return
 	}
 
-	if paddingMutated[len(paddingMutated)-1] == record[len(record)-1] {
-		t.Fatal("expected last payload byte to be mutated")
+	sess.syncPostHandshakeState(tap.clientSeq, tap.serverSeq, nil, nil)
+	insp := inspectClientCBCRecord(t, sess, header[0], body)
+
+	sendEncryptedAlert := func(desc uint8) {
+		rec, encErr := encryptServerRecord(sess, tlsRecordTypeAlert, []byte{alertLevelFatal, desc})
+		if encErr == nil {
+			_, _ = rawConn.Write(rec)
+		}
+	}
+
+	sendEncryptedHTTP := func() {
+		rec, encErr := encryptServerRecord(sess, tlsRecordTypeApplicationData, []byte("HTTP/1.0 200 OK\r\n\r\n"))
+		if encErr == nil {
+			_, _ = rawConn.Write(rec)
+		}
+	}
+
+	switch mode {
+	case modePOODLETLS:
+		if insp.validMAC {
+			sendEncryptedHTTP()
+		} else {
+			sendEncryptedAlert(20)
+		}
+	case modePOODLETLSSilent:
+		if insp.validMAC {
+			time.Sleep(300 * time.Millisecond)
+		} else {
+			sendEncryptedAlert(20)
+		}
+	case modeZombiePOODLE:
+		if insp.validMAC && !insp.validPad {
+			sendEncryptedAlert(21)
+		} else {
+			sendEncryptedAlert(20)
+		}
+	case modeGOLDENDOODLE:
+		if !insp.validPad {
+			sendEncryptedAlert(21)
+		} else {
+			sendEncryptedAlert(20)
+		}
+	default:
+		sendEncryptedAlert(20)
 	}
 }
 
-func TestMutateRecordErrors(t *testing.T) {
-	tests := []struct {
-		name     string
-		record   []byte
-		mutation mutationKind
-	}{
-		{
-			name:     "too short",
-			record:   []byte{0x17, 0x03, 0x03, 0x00, 0x00},
-			mutation: mutateMACArea,
-		},
-		{
-			name:     "invalid length header",
-			record:   []byte{0x17, 0x03, 0x03, 0x00, 0x10, 0x01, 0x02},
-			mutation: mutateMACArea,
-		},
-		{
-			name:     "payload too small",
-			record:   []byte{0x17, 0x03, 0x03, 0x00, 0x01, 0x01},
-			mutation: mutateMACArea,
-		},
-		{
-			name:     "unknown mutation",
-			record:   tlsRecord(0x17, []byte{0x10, 0x11, 0x12}),
-			mutation: mutationKind(99),
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := mutateRecord(tc.record, tc.mutation); err == nil {
-				t.Fatalf("expected error for %s", tc.name)
-			}
-		})
-	}
-}
-
-func TestBehaviorSignature(t *testing.T) {
-	if behaviorSignature(Behavior{TimedOut: true}) != "timeout" {
-		t.Fatal("expected timeout signature")
-	}
-
-	if behaviorSignature(Behavior{ConnectionClosed: true}) != "closed" {
-		t.Fatal("expected closed signature")
-	}
-
-	got := behaviorSignature(Behavior{RecordType: 21, AlertLevel: 2, AlertDescription: 20})
-	if got != "21:2:20" {
-		t.Fatalf("unexpected signature: %s", got)
-	}
-}
-
-func TestReadServerBehavior(t *testing.T) {
-	t.Run("header timeout", func(t *testing.T) {
-		conn := &stubConn{readErr: timeoutErr{}}
-		got, err := readServerBehavior(conn)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if !got.TimedOut {
-			t.Fatal("expected TimedOut=true")
-		}
-	})
-
-	t.Run("header eof", func(t *testing.T) {
-		conn := &stubConn{readErr: io.EOF}
-		got, err := readServerBehavior(conn)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if !got.ConnectionClosed {
-			t.Fatal("expected ConnectionClosed=true")
-		}
-	})
-
-	t.Run("header error", func(t *testing.T) {
-		conn := &stubConn{readErr: errors.New("read failed")}
-		if _, err := readServerBehavior(conn); err == nil {
-			t.Fatal("expected error")
-		}
-	})
-
-	t.Run("body eof", func(t *testing.T) {
-		truncated := []byte{0x15, 0x03, 0x03, 0x00, 0x04}
-		conn := &stubConn{reader: bytes.NewReader(truncated)}
-		got, err := readServerBehavior(conn)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if !got.ConnectionClosed {
-			t.Fatal("expected ConnectionClosed=true")
-		}
-	})
-
-	t.Run("body error", func(t *testing.T) {
-		header := []byte{0x15, 0x03, 0x03, 0x00, 0x02}
-		conn := &stubConn{reader: io.MultiReader(bytes.NewReader(header), errReader{err: errors.New("body err")})}
-		if _, err := readServerBehavior(conn); err == nil {
-			t.Fatal("expected body read error")
-		}
-	})
-
-	t.Run("valid alert record", func(t *testing.T) {
-		alert := tlsRecord(0x15, []byte{0x02, 0x14})
-		conn := &stubConn{reader: bytes.NewReader(alert)}
-		got, err := readServerBehavior(conn)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if got.RecordType != 0x15 || got.AlertLevel != 2 || got.AlertDescription != 20 {
-			t.Fatalf("unexpected behavior: %+v", got)
-		}
-	})
-
-	t.Run("valid non-alert record", func(t *testing.T) {
-		app := tlsRecord(0x17, []byte{0xaa, 0xbb})
-		conn := &stubConn{reader: bytes.NewReader(app)}
-		got, err := readServerBehavior(conn)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if got.RecordType != 0x17 || got.AlertLevel != 0 || got.AlertDescription != 0 {
-			t.Fatalf("unexpected behavior: %+v", got)
-		}
-	})
-}
-
-type errReader struct {
-	err error
-}
-
-func (r errReader) Read([]byte) (int, error) {
-	return 0, r.err
-}
-
-func TestIsTimeoutError(t *testing.T) {
-	if !isTimeoutError(timeoutErr{}) {
-		t.Fatal("expected timeout error to return true")
-	}
-
-	if isTimeoutError(nonTimeoutNetErr{}) {
-		t.Fatal("expected non-timeout net error to return false")
-	}
-
-	if isTimeoutError(errors.New("plain error")) {
-		t.Fatal("expected plain error to return false")
-	}
-}
-
-func TestServerNameFromHost(t *testing.T) {
-	if got := serverNameFromHost("127.0.0.1"); got != "" {
-		t.Fatalf("expected empty server name for IPv4, got %q", got)
-	}
-
-	if got := serverNameFromHost("::1"); got != "" {
-		t.Fatalf("expected empty server name for IPv6, got %q", got)
-	}
-
-	if got := serverNameFromHost("example.com"); got != "example.com" {
-		t.Fatalf("expected example.com, got %q", got)
-	}
-}
-
-func TestRecordingConnWrite(t *testing.T) {
-	inner := &stubConn{}
-	rec := &recordingConn{Conn: inner}
-
-	n, err := rec.Write([]byte("hello"))
+func encryptServerRecord(sess *cbcSession, recType uint8, content []byte) ([]byte, error) {
+	mac, err := sess.computeMAC(sess.serverMACKey, sess.serverSeq, recType, sess.version, content)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		return nil, err
 	}
 
-	if n != 5 || string(rec.written) != "hello" {
-		t.Fatalf("unexpected write result: n=%d written=%q", n, rec.written)
+	blockSize := sess.spec.blockSize
+	rem := (len(content) + len(mac) + 1) % blockSize
+	padLen := (blockSize - rem) % blockSize
+	totalLen := len(content) + len(mac) + padLen + 1
+
+	plaintext := make([]byte, totalLen)
+	copy(plaintext, content)
+	copy(plaintext[len(content):], mac)
+	for i := len(content) + len(mac); i < totalLen; i++ {
+		plaintext[i] = byte(padLen)
 	}
 
-	failRec := &recordingConn{Conn: &stubConn{writeErr: errors.New("boom")}}
-	_, err = failRec.Write([]byte("world"))
-	if err == nil || !strings.Contains(err.Error(), "write failed:") {
-		t.Fatalf("expected wrapped write error, got %v", err)
+	iv := make([]byte, blockSize)
+	if _, err := rand.Read(iv); err != nil {
+		return nil, err
 	}
+
+	ct := make([]byte, totalLen)
+	cipher.NewCBCEncrypter(sess.serverBlock, iv).CryptBlocks(ct, plaintext)
+	payload := append(iv, ct...)
+	sess.serverSeq++
+
+	return tlsRecord(recType, sess.version, payload), nil
 }
 
-func TestCheckPaddingOracleNotVulnerable(t *testing.T) {
-	stubNoopStartTLS(t)
-
-	tlsCfg := newTestTLSServerConfig(t)
-	var wg sync.WaitGroup
-
-	oldDial := dialContextFunc
-	dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-		clientConn, serverConn := net.Pipe()
-		wg.Add(1)
-
-		go func() {
-			defer wg.Done()
-			defer serverConn.Close()
-
-			_ = serverConn.SetDeadline(time.Now().Add(3 * time.Second))
-			srv := tls.Server(serverConn, tlsCfg)
-
-			if err := srv.Handshake(); err != nil {
-				return
-			}
-
-			buf := make([]byte, 1024)
-			if _, err := srv.Read(buf); err != nil {
-				return
-			}
-
-			// Read the mutated raw TLS record directly and reply with the same
-			// unencrypted alert for both probes so behavior signatures match.
-			header := make([]byte, 5)
-			if _, err := io.ReadFull(serverConn, header); err != nil {
-				return
-			}
-
-			bodyLen := int(binary.BigEndian.Uint16(header[3:5]))
-			body := make([]byte, bodyLen)
-			if _, err := io.ReadFull(serverConn, body); err != nil {
-				return
-			}
-
-			_, _ = serverConn.Write(tlsRecord(0x15, []byte{0x02, 0x14}))
-		}()
-
-		return clientConn, nil
-	}
-	t.Cleanup(func() {
-		dialContextFunc = oldDial
-		wg.Wait()
-	})
-
-	vulnerable, err := CheckPaddingOracle("127.0.0.1", "443")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if vulnerable {
-		t.Fatal("expected not vulnerable when both probes receive identical alert")
-	}
-}
-
-func TestCheckPaddingOracleVulnerable(t *testing.T) {
-	stubNoopStartTLS(t)
-
-	tlsCfg := newTestTLSServerConfig(t)
-	var wg sync.WaitGroup
-	var calls atomic.Int32
-
-	oldDial := dialContextFunc
-	dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-		call := calls.Add(1)
-		clientConn, serverConn := net.Pipe()
-		wg.Add(1)
-
-		go func() {
-			defer wg.Done()
-			defer serverConn.Close()
-
-			_ = serverConn.SetDeadline(time.Now().Add(3 * time.Second))
-			srv := tls.Server(serverConn, tlsCfg)
-
-			if err := srv.Handshake(); err != nil {
-				return
-			}
-
-			buf := make([]byte, 1024)
-			if _, err := srv.Read(buf); err != nil {
-				return
-			}
-
-			// Read the mutated raw TLS record directly so we can return distinct alerts.
-			header := make([]byte, 5)
-			if _, err := io.ReadFull(serverConn, header); err != nil {
-				return
-			}
-
-			bodyLen := int(binary.BigEndian.Uint16(header[3:5]))
-			body := make([]byte, bodyLen)
-			if _, err := io.ReadFull(serverConn, body); err != nil {
-				return
-			}
-
-			if call == 1 {
-				_, _ = serverConn.Write(tlsRecord(0x15, []byte{0x02, 0x14}))
-			} else {
-				_, _ = serverConn.Write(tlsRecord(0x15, []byte{0x02, 0x16}))
-			}
-		}()
-
-		return clientConn, nil
-	}
-	t.Cleanup(func() {
-		dialContextFunc = oldDial
-		wg.Wait()
-	})
-
-	vulnerable, err := CheckPaddingOracle("example.com", "443")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if !vulnerable {
-		t.Fatal("expected vulnerable when probes receive different alerts")
-	}
-}
-
-func TestCheckPaddingOracleErrors(t *testing.T) {
-	stubNoopStartTLS(t)
-
-	t.Run("first probe dial error", func(t *testing.T) {
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return nil, errors.New("dial failed")
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		vulnerable, err := CheckPaddingOracle("example.com", "443")
-		if err == nil {
-			t.Fatal("expected dial error")
-		}
-
-		if vulnerable {
-			t.Fatal("expected vulnerable=false on error")
-		}
-	})
-
-	t.Run("second probe dial error", func(t *testing.T) {
-		tlsCfg := newTestTLSServerConfig(t)
-		var wg sync.WaitGroup
-		var calls atomic.Int32
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			if calls.Add(1) == 2 {
-				return nil, errors.New("second dial failed")
-			}
-
-			clientConn, serverConn := net.Pipe()
-			wg.Add(1)
-
-			go func() {
-				defer wg.Done()
-				defer serverConn.Close()
-
-				_ = serverConn.SetDeadline(time.Now().Add(3 * time.Second))
-				srv := tls.Server(serverConn, tlsCfg)
-
-				if err := srv.Handshake(); err != nil {
-					return
-				}
-
-				buf := make([]byte, 1024)
-				if _, err := srv.Read(buf); err != nil {
-					return
-				}
-
-				header := make([]byte, 5)
-				if _, err := io.ReadFull(serverConn, header); err != nil {
-					return
-				}
-
-				bodyLen := int(binary.BigEndian.Uint16(header[3:5]))
-				body := make([]byte, bodyLen)
-				if _, err := io.ReadFull(serverConn, body); err != nil {
-					return
-				}
-
-				_, _ = serverConn.Write(tlsRecord(0x15, []byte{0x02, 0x14}))
-			}()
-
-			return clientConn, nil
-		}
-		t.Cleanup(func() {
-			dialContextFunc = oldDial
-			wg.Wait()
-		})
-
-		vulnerable, err := CheckPaddingOracle("example.com", "443")
-		if err == nil {
-			t.Fatal("expected second probe dial error")
-		}
-
-		if vulnerable {
-			t.Fatal("expected vulnerable=false on error")
-		}
-	})
-}
-
-func TestRunMalformedRecordProbeErrorPaths(t *testing.T) {
-	t.Run("starttls error", func(t *testing.T) {
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		oldStartTLS := startTLSFunc
-		startTLSFunc = func(context.Context, net.Conn, string) error {
-			return errors.New("starttls failed")
-		}
-		t.Cleanup(func() { startTLSFunc = oldStartTLS })
-
-		if _, err := runMalformedRecordProbe("example.com", "443", mutateMACArea); err == nil {
-			t.Fatal("expected starttls error")
-		}
-	})
-
-	t.Run("handshake error", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{readErr: io.EOF}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		if _, err := runMalformedRecordProbe("example.com", "443", mutateMACArea); err == nil {
-			t.Fatal("expected handshake error")
-		}
-	})
-
-	cases := []struct {
-		name      string
-		configure func(*wrappingConn)
-		mutation  mutationKind
-	}{
-		{
-			name: "app data write deadline error",
-			configure: func(w *wrappingConn) {
-				w.failWriteDLOn = 1
-				w.writeDLErr = errors.New("write deadline 1")
-			},
-			mutation: mutateMACArea,
-		},
-		{
-			name: "raw write deadline error",
-			configure: func(w *wrappingConn) {
-				w.failWriteDLOn = 2
-				w.writeDLErr = errors.New("write deadline 2")
-			},
-			mutation: mutateMACArea,
-		},
-		{
-			name: "raw write error",
-			configure: func(w *wrappingConn) {
-				w.failWriteOnCall = 4
-				w.writeErr = errors.New("raw write failed")
-			},
-			mutation: mutateMACArea,
-		},
-		{
-			name: "read deadline error",
-			configure: func(w *wrappingConn) {
-				w.failReadDLOn = 1
-				w.readDLErr = errors.New("read deadline")
-			},
-			mutation: mutateMACArea,
-		},
-		{
-			name:      "unknown mutation error",
-			configure: func(*wrappingConn) {},
-			mutation:  mutationKind(99),
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			stubNoopStartTLS(t)
-
-			tlsCfg := newTestTLSServerConfig(t)
-			var wg sync.WaitGroup
-
-			oldDial := dialContextFunc
-			dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-				clientConn, serverConn := net.Pipe()
-				w := &wrappingConn{Conn: clientConn}
-				tc.configure(w)
-
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					defer serverConn.Close()
-
-					_ = serverConn.SetDeadline(time.Now().Add(3 * time.Second))
-					srv := tls.Server(serverConn, tlsCfg)
-
-					if err := srv.Handshake(); err != nil {
-						return
-					}
-
-					buf := make([]byte, 1024)
-					_, _ = srv.Read(buf)
-					_, _ = srv.Read(buf)
-				}()
-
-				return w, nil
-			}
-			t.Cleanup(func() {
-				dialContextFunc = oldDial
-				wg.Wait()
-			})
-
-			if _, err := runMalformedRecordProbe("example.com", "443", tc.mutation); err == nil {
-				t.Fatalf("expected error for %s", tc.name)
-			}
-		})
-	}
-}
-
-func tlsRecord(recordType byte, payload []byte) []byte {
+func tlsRecord(recordType uint8, version uint16, payload []byte) []byte {
 	record := make([]byte, 5+len(payload))
 	record[0] = recordType
-	record[1] = 0x03
-	record[2] = 0x03
+	binary.BigEndian.PutUint16(record[1:3], version)
 	binary.BigEndian.PutUint16(record[3:5], uint16(len(payload)))
 	copy(record[5:], payload)
 
