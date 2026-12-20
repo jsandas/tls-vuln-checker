@@ -90,7 +90,7 @@ func (t *Ticketbleed) probeTicketbleed(ctx context.Context, host, port string) (
 	params, err := t.acquireSessionTicket(ctx, host, port)
 	if err != nil {
 		var tlsAlert tls.AlertError
-		if errors.As(err, &tlsAlert) {
+		if errors.As(err, &tlsAlert) || tlsutil.IsTLSAlert(err) {
 			return false, nil
 		}
 

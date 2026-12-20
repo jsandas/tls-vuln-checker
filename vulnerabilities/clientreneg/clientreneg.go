@@ -127,7 +127,7 @@ func (c *ClientInitiatedRenegotiation) probeRenegotiation(ctx context.Context, h
 
 	if err = tlsConn.HandshakeContext(ctx); err != nil {
 		var tlsAlert tls.AlertError
-		if errors.As(err, &tlsAlert) {
+		if errors.As(err, &tlsAlert) || tlsutil.IsTLSAlert(err) {
 			return probeOutcome{renegotiationMode: modeNone}, nil
 		}
 

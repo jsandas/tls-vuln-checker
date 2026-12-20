@@ -72,6 +72,23 @@ func IsClosedOrTimeout(err error) bool {
 	return IsConnectionClosed(err) || IsTimeoutError(err)
 }
 
+// IsTLSAlert reports whether err represents a TLS alert returned by crypto/tls
+// (either a local AlertError or a remote alert wrapped in *net.OpError).
+func IsTLSAlert(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "remote error" && opErr.Err != nil {
+		if strings.HasPrefix(opErr.Err.Error(), "tls: ") {
+			return true
+		}
+	}
+
+	return strings.Contains(err.Error(), "remote error: tls: ")
+}
+
 func clampedDeadline(ctx context.Context, fallback time.Duration) time.Time {
 	deadline := time.Now().Add(fallback)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {

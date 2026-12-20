@@ -224,3 +224,20 @@ func TestLockedBufferAndParseKeyLogMasterSecret(t *testing.T) {
 		t.Fatal("expected error when valid CLIENT_RANDOM line is missing")
 	}
 }
+
+func TestIsTLSAlert(t *testing.T) {
+	t.Parallel()
+
+	if IsTLSAlert(nil) {
+		t.Fatal("expected false for nil")
+	}
+	if !IsTLSAlert(&net.OpError{Op: "remote error", Err: errors.New("tls: handshake failure")}) {
+		t.Fatal("expected true for remote TLS alert OpError")
+	}
+	if !IsTLSAlert(errors.New("remote error: tls: protocol version not supported")) {
+		t.Fatal("expected true for wrapped remote TLS alert string")
+	}
+	if IsTLSAlert(errors.New("connection refused")) {
+		t.Fatal("expected false for non-alert error")
+	}
+}

@@ -3,10 +3,14 @@ package ticketbleed
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
 
@@ -215,4 +219,355 @@ func TestReadResumptionResponse(t *testing.T) {
 			t.Fatal("expected sawCert=true")
 		}
 	})
+
+	t.Run("alert before server hello errors", func(t *testing.T) {
+		t.Parallel()
+
+		alert := testutil.BuildTLSRecord(t, tlsutil.RecordTypeAlert, ftls.VersionTLS12, []byte{tlsutil.AlertLevelFatal, 40})
+		if _, _, err := readResumptionResponse(&testutil.StubConn{Data: alert}); err == nil {
+			t.Fatal("expected alert error")
+		}
+	})
+
+	t.Run("alert after server hello returns echoed id", func(t *testing.T) {
+		t.Parallel()
+
+		sid := make([]byte, 32)
+		sid[0] = 0x01
+		sid[3] = 0xaa
+		data := append(
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, buildServerHello(t, sid)),
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeAlert, ftls.VersionTLS12, []byte{tlsutil.AlertLevelFatal, 20})...,
+		)
+		got, sawCert, err := readResumptionResponse(&testutil.StubConn{Data: data})
+		if err != nil || sawCert || !bytes.Equal(got, sid) {
+			t.Fatalf("unexpected result: sid=%x sawCert=%v err=%v", got, sawCert, err)
+		}
+	})
+
+	t.Run("benign EOF after server hello returns echoed id", func(t *testing.T) {
+		t.Parallel()
+
+		sid := []byte{0x01}
+		data := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, buildServerHello(t, sid))
+		got, _, err := readResumptionResponse(&testutil.StubConn{Data: data})
+		if err != nil || !bytes.Equal(got, sid) {
+			t.Fatalf("unexpected result: sid=%x err=%v", got, err)
+		}
+	})
+
+	t.Run("server hello done returns echoed id", func(t *testing.T) {
+		t.Parallel()
+
+		sid := []byte{0x01}
+		shd := []byte{ftls.TypeServerHelloDone, 0, 0, 0}
+		data := append(
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, buildServerHello(t, sid)),
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, shd)...,
+		)
+		got, sawCert, err := readResumptionResponse(&testutil.StubConn{Data: data})
+		if err != nil || sawCert || !bytes.Equal(got, sid) {
+			t.Fatalf("unexpected result: sid=%x sawCert=%v err=%v", got, sawCert, err)
+		}
+	})
+
+	t.Run("read error before server hello and malformed server hello", func(t *testing.T) {
+		t.Parallel()
+
+		if _, _, err := readResumptionResponse(&testutil.StubConn{ReadErr: io.EOF}); err == nil {
+			t.Fatal("expected EOF error")
+		}
+
+		badSH := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, []byte{ftls.TypeServerHello, 0, 0, 2, 0, 0})
+		if _, _, err := readResumptionResponse(&testutil.StubConn{Data: badSH}); err == nil {
+			t.Fatal("expected unmarshal error")
+		}
+	})
+}
+
+func TestProbeTicketbleedEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	cert := testutil.GenerateSelfSignedCert(t)
+	serveTicketHandshake := func(disableTickets bool) net.Conn {
+		clientConn, serverConn := net.Pipe()
+		go func() {
+			defer serverConn.Close()
+			_ = serverConn.SetDeadline(time.Now().Add(3 * time.Second))
+			srv := tls.Server(serverConn, &tls.Config{
+				Certificates:           []tls.Certificate{cert},
+				MinVersion:             tls.VersionTLS12,
+				MaxVersion:             tls.VersionTLS12,
+				SessionTicketsDisabled: disableTickets,
+			})
+			_ = srv.Handshake()
+		}()
+
+		return clientConn
+	}
+
+	t.Run("vulnerable across two resumptions", func(t *testing.T) {
+		t.Parallel()
+
+		var dials atomic.Int32
+		tb := Ticketbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				switch dials.Add(1) {
+				case 1:
+					return serveTicketHandshake(false), nil
+				case 2:
+					sid := make([]byte, 32)
+					sid[0], sid[1], sid[2] = 0x01, 0xde, 0xad
+					data := append(
+						testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, buildServerHello(t, sid)),
+						testutil.BuildTLSRecord(t, tlsutil.RecordTypeChangeCipherSpec, ftls.VersionTLS12, []byte{0x01})...,
+					)
+
+					return &testutil.StubConn{Data: data}, nil
+				default:
+					sid := make([]byte, 32)
+					sid[0], sid[1], sid[2] = 0x02, 0xbe, 0xef
+					data := append(
+						testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, buildServerHello(t, sid)),
+						testutil.BuildTLSRecord(t, tlsutil.RecordTypeChangeCipherSpec, ftls.VersionTLS12, []byte{0x01})...,
+					)
+
+					return &testutil.StubConn{Data: data}, nil
+				}
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		if err := tb.CheckContext(ctx, "example.com", "443"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if tb.Vulnerable != result.Vulnerable {
+			t.Fatalf("expected %s, got %s", result.Vulnerable, tb.Vulnerable)
+		}
+	})
+
+	t.Run("not vulnerable when first resumption echoes 1-byte sid", func(t *testing.T) {
+		t.Parallel()
+
+		var dials atomic.Int32
+		tb := Ticketbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				if dials.Add(1) == 1 {
+					return serveTicketHandshake(false), nil
+				}
+				data := append(
+					testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, buildServerHello(t, []byte{0x01})),
+					testutil.BuildTLSRecord(t, tlsutil.RecordTypeChangeCipherSpec, ftls.VersionTLS12, []byte{0x01})...,
+				)
+
+				return &testutil.StubConn{Data: data}, nil
+			},
+		}
+
+		if err := tb.Check("example.com", "443"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if tb.Vulnerable != result.NotVulnerable || dials.Load() != 2 {
+			t.Fatalf("expected not vulnerable with 2 dials, got vuln=%s dials=%d", tb.Vulnerable, dials.Load())
+		}
+	})
+
+	t.Run("not vulnerable when tickets disabled", func(t *testing.T) {
+		t.Parallel()
+
+		var dials atomic.Int32
+		tb := Ticketbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				dials.Add(1)
+
+				return serveTicketHandshake(true), nil
+			},
+		}
+
+		if err := tb.Check("example.com", "443"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if tb.Vulnerable != result.NotVulnerable || dials.Load() != 1 {
+			t.Fatalf("expected not vulnerable with 1 dial, got vuln=%s dials=%d", tb.Vulnerable, dials.Load())
+		}
+	})
+
+	t.Run("not vulnerable on initial tls alert", func(t *testing.T) {
+		t.Parallel()
+
+		alert := testutil.BuildTLSRecord(t, tlsutil.RecordTypeAlert, ftls.VersionTLS12, []byte{tlsutil.AlertLevelFatal, 40})
+		tb := Ticketbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{Data: alert}, nil
+			},
+		}
+
+		if err := tb.Check("example.com", "443"); err != nil {
+			t.Fatalf("expected nil error on tls alert, got %v", err)
+		}
+		if tb.Vulnerable != result.NotVulnerable {
+			t.Fatalf("expected %s, got %s", result.NotVulnerable, tb.Vulnerable)
+		}
+	})
+
+	t.Run("error propagation", func(t *testing.T) {
+		t.Parallel()
+
+		dialErr := errors.New("dial boom")
+		tb := Ticketbleed{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, dialErr
+			},
+		}
+		if err := tb.Check("example.com", "443"); !errors.Is(err, dialErr) {
+			t.Fatalf("expected dial error, got %v", err)
+		}
+
+		stlsErr := errors.New("starttls boom")
+		tb = Ticketbleed{
+			StartTLS: func(context.Context, net.Conn, string) error {
+				return stlsErr
+			},
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{}, nil
+			},
+		}
+		if err := tb.Check("example.com", "443"); !errors.Is(err, stlsErr) {
+			t.Fatalf("expected starttls error, got %v", err)
+		}
+
+		// Resumption #1 dial error
+		var dials atomic.Int32
+		tb = Ticketbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				if dials.Add(1) == 1 {
+					return serveTicketHandshake(false), nil
+				}
+
+				return nil, dialErr
+			},
+		}
+		if err := tb.Check("example.com", "443"); !errors.Is(err, dialErr) {
+			t.Fatalf("expected resumption dial error, got %v", err)
+		}
+
+		// Resumption #2 dial error
+		dials.Store(0)
+		tb = Ticketbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				switch dials.Add(1) {
+				case 1:
+					return serveTicketHandshake(false), nil
+				case 2:
+					sid := make([]byte, 32)
+					sid[0], sid[1] = 0x01, 0xaa
+					data := append(
+						testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, buildServerHello(t, sid)),
+						testutil.BuildTLSRecord(t, tlsutil.RecordTypeChangeCipherSpec, ftls.VersionTLS12, []byte{0x01})...,
+					)
+
+					return &testutil.StubConn{Data: data}, nil
+				default:
+					return nil, dialErr
+				}
+			},
+		}
+		if err := tb.Check("example.com", "443"); !errors.Is(err, dialErr) {
+			t.Fatalf("expected second resumption error, got %v", err)
+		}
+
+		// Resumption StartTLS / SetDeadline / Write errors
+		params := &ticketParams{version: ftls.VersionTLS12, cipherSuite: ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ticket: []byte("tkt")}
+		tb = Ticketbleed{
+			StartTLS: func(context.Context, net.Conn, string) error { return stlsErr },
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{}, nil
+			},
+		}
+		if _, _, err := tb.probeResumption(context.Background(), "example.com", "443", params, []byte{0x01}); !errors.Is(err, stlsErr) {
+			t.Fatalf("expected resumption starttls error, got %v", err)
+		}
+
+		dlErr := errors.New("deadline boom")
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		tb = Ticketbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{SetDeadlineErr: dlErr}, nil
+			},
+		}
+		if _, _, err := tb.probeResumption(ctx, "example.com", "443", params, []byte{0x01}); !errors.Is(err, dlErr) {
+			t.Fatalf("expected deadline error, got %v", err)
+		}
+
+		wrErr := errors.New("write boom")
+		tb = Ticketbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{WriteErr: wrErr}, nil
+			},
+		}
+		if _, _, err := tb.probeResumption(context.Background(), "example.com", "443", params, []byte{0x01}); !errors.Is(err, wrErr) {
+			t.Fatalf("expected write error, got %v", err)
+		}
+	})
+}
+
+func TestTicketbleedHelpers(t *testing.T) {
+	t.Parallel()
+
+	var zero Ticketbleed
+	if zero.dialFunc() == nil || zero.startTLSFunc() == nil {
+		t.Fatal("expected default dialFunc and startTLSFunc to be non-nil")
+	}
+
+	if suites := allGoTLS10to12CipherSuites(); len(suites) == 0 {
+		t.Fatal("expected non-empty TLS 1.0-1.2 cipher suites")
+	}
+
+	rec12, err := buildResumptionClientHello("example.com", &ticketParams{
+		version:              ftls.VersionTLS12,
+		cipherSuite:          ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		ticket:               []byte("ticket-12"),
+		extendedMasterSecret: true,
+	}, []byte{0x01})
+	if err != nil || rec12[0] != tlsutil.RecordTypeHandshake {
+		t.Fatalf("unexpected TLS 1.2 resumption ClientHello: err=%v", err)
+	}
+
+	rec10, err := buildResumptionClientHello("127.0.0.1", &ticketParams{
+		version:     ftls.VersionTLS10,
+		cipherSuite: ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
+		ticket:      []byte("ticket-10"),
+	}, []byte{0x02})
+	if err != nil || rec10[0] != tlsutil.RecordTypeHandshake {
+		t.Fatalf("unexpected TLS 1.0 resumption ClientHello: err=%v", err)
+	}
+
+	// Tap observes ServerHello ExtendedMasterSecret.
+	sh := &ftls.ServerHelloMsg{
+		Vers:                 ftls.VersionTLS12,
+		Random:               make([]byte, 32),
+		CipherSuite:          ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		ExtendedMasterSecret: true,
+	}
+	shBytes, err := sh.Marshal()
+	if err != nil {
+		t.Fatalf("marshal ServerHello: %v", err)
+	}
+	tap := &ticketTapConn{Conn: &testutil.StubConn{Data: testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, shBytes)}}
+	buf := make([]byte, 256)
+	_, _ = tap.Read(buf)
+	if !tap.extendedMasterSecret {
+		t.Fatal("expected extendedMasterSecret=true on tap")
+	}
 }
