@@ -119,6 +119,7 @@ func TestBuildMergesSimulatorProbeData(t *testing.T) {
 	t.Cleanup(func() { startTLSFunc = oldStartTLS })
 
 	oldSimulator := performSimulatorHandshakeFunc
+	oldSSLv2Simulator := performSimulatorSSLv2HandshakeFunc
 	performSimulatorHandshakeFunc = func(
 		protocolVer uint16,
 		ciphers []uint16,
@@ -138,7 +139,11 @@ func TestBuildMergesSimulatorProbeData(t *testing.T) {
 
 		return nil, errors.New("unsupported probe")
 	}
+	performSimulatorSSLv2HandshakeFunc = func([]uint32, string) (*tlssim.SSLv2HandshakeResult, error) {
+		return nil, errors.New("unsupported sslv2 probe")
+	}
 	t.Cleanup(func() { performSimulatorHandshakeFunc = oldSimulator })
+	t.Cleanup(func() { performSimulatorSSLv2HandshakeFunc = oldSSLv2Simulator })
 
 	p := NewProfiler()
 	profile, err := p.Build(context.Background(), "127.0.0.1", "443")
@@ -152,6 +157,40 @@ func TestBuildMergesSimulatorProbeData(t *testing.T) {
 
 	if !profile.SupportsCipherSuite(0x0005) {
 		t.Fatalf("expected RC4 suite support from simulator probe, got: %v", profile.SupportedCipherSuites)
+	}
+}
+
+func TestBuildMergesSimulatorSSLv2Support(t *testing.T) {
+	oldStartTLS := startTLSFunc
+	startTLSFunc = func(_ context.Context, _ net.Conn, _ string) error {
+		return errors.New("force go probe failure")
+	}
+	t.Cleanup(func() { startTLSFunc = oldStartTLS })
+
+	oldSimulator := performSimulatorHandshakeFunc
+	oldSSLv2Simulator := performSimulatorSSLv2HandshakeFunc
+	performSimulatorHandshakeFunc = func(
+		_ uint16,
+		_ []uint16,
+		_ []ftls.CurveID,
+		_ string,
+	) (*tlssim.TLSHandshakeResult, error) {
+		return nil, errors.New("unsupported tls probe")
+	}
+	performSimulatorSSLv2HandshakeFunc = func([]uint32, string) (*tlssim.SSLv2HandshakeResult, error) {
+		return &tlssim.SSLv2HandshakeResult{Protocol: int(VersionSSL20)}, nil
+	}
+	t.Cleanup(func() { performSimulatorHandshakeFunc = oldSimulator })
+	t.Cleanup(func() { performSimulatorSSLv2HandshakeFunc = oldSSLv2Simulator })
+
+	p := NewProfiler()
+	profile, err := p.Build(context.Background(), "127.0.0.1", "443")
+	if err != nil {
+		t.Fatalf("unexpected build error: %v", err)
+	}
+
+	if !profile.SupportsVersion(VersionSSL20) {
+		t.Fatalf("expected SSLv2 support from simulator probe, got: %v", profile.SupportedVersions)
 	}
 }
 
@@ -194,9 +233,14 @@ func stubSimulatorError(t *testing.T) {
 	t.Helper()
 
 	old := performSimulatorHandshakeFunc
+	oldSSLv2 := performSimulatorSSLv2HandshakeFunc
 	performSimulatorHandshakeFunc = func(uint16, []uint16, []ftls.CurveID, string) (*tlssim.TLSHandshakeResult, error) {
+		return nil, errors.New("simulator disabled for this test")
+	}
+	performSimulatorSSLv2HandshakeFunc = func([]uint32, string) (*tlssim.SSLv2HandshakeResult, error) {
 		return nil, errors.New("simulator disabled for this test")
 	}
 
 	t.Cleanup(func() { performSimulatorHandshakeFunc = old })
+	t.Cleanup(func() { performSimulatorSSLv2HandshakeFunc = oldSSLv2 })
 }

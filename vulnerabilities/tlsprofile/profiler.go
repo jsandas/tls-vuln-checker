@@ -27,6 +27,7 @@ const (
 // startTLSFunc is a package-level variable so it can be replaced in tests.
 var startTLSFunc = starttls.StartTLS
 var performSimulatorHandshakeFunc = simulator.PerformTLSHandshake
+var performSimulatorSSLv2HandshakeFunc = simulator.PerformSSLv2Handshake
 
 // Profiler probes a target endpoint for TLS capabilities.
 type Profiler struct {
@@ -154,6 +155,11 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 	}
 
 	for _, version := range profile.SupportedVersions {
+		if version == VersionSSL20 {
+			// SSLv2 uses 3-byte cipher specs; keep version detection only for now.
+			continue
+		}
+
 		if version > tls.VersionTLS12 {
 			continue
 		}
@@ -272,6 +278,20 @@ func probeCipherSuite(
 }
 
 func probeVersionWithSimulator(host, port string, version uint16) (bool, error) {
+	if version == VersionSSL20 {
+		target := net.JoinHostPort(host, port)
+		result, err := performSimulatorSSLv2HandshakeFunc(nil, target)
+		if err != nil {
+			return false, err
+		}
+
+		if result == nil {
+			return false, errors.New("simulator returned nil sslv2 result")
+		}
+
+		return result.Protocol == int(VersionSSL20), nil
+	}
+
 	target := net.JoinHostPort(host, port)
 	result, err := performSimulatorHandshakeFunc(version, nil, nil, target)
 	if err != nil {
@@ -286,6 +306,10 @@ func probeVersionWithSimulator(host, port string, version uint16) (bool, error) 
 }
 
 func probeCipherSuiteWithSimulator(host, port string, version uint16, suite uint16) (bool, error) {
+	if version == VersionSSL20 {
+		return false, nil
+	}
+
 	target := net.JoinHostPort(host, port)
 	result, err := performSimulatorHandshakeFunc(version, []uint16{suite}, nil, target)
 	if err != nil {

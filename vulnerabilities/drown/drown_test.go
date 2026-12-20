@@ -27,6 +27,10 @@ func TestCheckVulnerableWhenSSL2Supported(t *testing.T) {
 	if check.Vulnerable != vulnerable {
 		t.Fatalf("expected vulnerable=%s, got %s", vulnerable, check.Vulnerable)
 	}
+
+	if check.Signal != signalSSLv2Supported {
+		t.Fatalf("expected signal=%s, got %s", signalSSLv2Supported, check.Signal)
+	}
 }
 
 func TestCheckVulnerableWhenExportCipherSupported(t *testing.T) {
@@ -50,6 +54,10 @@ func TestCheckVulnerableWhenExportCipherSupported(t *testing.T) {
 	if check.Vulnerable != vulnerable {
 		t.Fatalf("expected vulnerable=%s, got %s", vulnerable, check.Vulnerable)
 	}
+
+	if check.Signal != signalExportCipherRisk {
+		t.Fatalf("expected signal=%s, got %s", signalExportCipherRisk, check.Signal)
+	}
 }
 
 func TestCheckNotVulnerableWhenNoSignals(t *testing.T) {
@@ -71,6 +79,10 @@ func TestCheckNotVulnerableWhenNoSignals(t *testing.T) {
 	if check.Vulnerable != notVulnerable {
 		t.Fatalf("expected vulnerable=%s, got %s", notVulnerable, check.Vulnerable)
 	}
+
+	if check.Signal != signalNone {
+		t.Fatalf("expected signal=%s, got %s", signalNone, check.Signal)
+	}
 }
 
 func TestCheckPropagatesProfilerError(t *testing.T) {
@@ -89,5 +101,9 @@ func TestCheckPropagatesProfilerError(t *testing.T) {
 
 	if check.Vulnerable != testFailed {
 		t.Fatalf("expected vulnerable=%s, got %s", testFailed, check.Vulnerable)
+	}
+
+	if check.Signal != signalNone {
+		t.Fatalf("expected signal=%s, got %s", signalNone, check.Signal)
 	}
 }

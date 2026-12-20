@@ -49,6 +49,10 @@ Checks for the protocol/cipher support condition associated with BEAST risk: TLS
 ### DROWN (Risk Signal)
 
 Checks for DROWN exposure signals by testing SSLv2 support and SSLv2-export style cipher support.
+The result includes `Signal` with values:
+- `sslv2_supported`
+- `export_cipher_risk`
+- `none`
 
 ### POODLE (SSL)
 
@@ -127,7 +131,7 @@ Current APIs:
 - `debianweakkey.DebianWeakKey.Check(keysize, modulus)` sets `Vulnerable` to `yes`, `no`, `error`, or `uncommonKey` for unsupported key sizes.
 - `rc4.RC4.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on RC4 suite support.
 - `beast.BEAST.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` for the TLS 1.0 + CBC risk condition.
-- `drown.DROWN.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on SSLv2 and export-cipher signals.
+- `drown.DROWN.Check(host, port)` sets `Vulnerable` and `Signal` (`sslv2_supported`, `export_cipher_risk`, `none`) based on SSLv2 and export-cipher signals.
 - `poodlessl.POODLESSL.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on SSLv3 + CBC support.
 - `crime.CRIME.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS compression negotiation.
 - `freak.FREAK.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on export RSA suite support.

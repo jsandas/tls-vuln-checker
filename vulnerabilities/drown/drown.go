@@ -13,6 +13,12 @@ const (
 	testFailed    = "error"
 )
 
+const (
+	signalNone            = "none"
+	signalSSLv2Supported  = "sslv2_supported"
+	signalExportCipherRisk = "export_cipher_risk"
+)
+
 var drownCipherSuites = []uint16{
 	0x0003, // TLS_RSA_EXPORT_WITH_RC4_40_MD5
 	0x0006, // TLS_RSA_EXPORT_WITH_RC2_CBC_40_MD5
@@ -29,6 +35,7 @@ var profileBuilderFunc = buildProfile
 // DROWN checks for SSLv2 or SSLv2-export cipher support signals.
 type DROWN struct {
 	Vulnerable string `json:"vulnerable"`
+	Signal     string `json:"signal"`
 }
 
 // Check reports vulnerable when SSLv2 or SSLv2-export style suites are supported.
@@ -39,12 +46,14 @@ func (d *DROWN) Check(host, port string) error {
 	profile, err := profileBuilderFunc(ctx, host, port)
 	if err != nil {
 		d.Vulnerable = testFailed
+		d.Signal = signalNone
 
 		return err
 	}
 
 	if profile.SupportsVersion(tlsprofile.VersionSSL20) {
 		d.Vulnerable = vulnerable
+		d.Signal = signalSSLv2Supported
 
 		return nil
 	}
@@ -52,12 +61,14 @@ func (d *DROWN) Check(host, port string) error {
 	for _, suite := range drownCipherSuites {
 		if profile.SupportsCipherSuite(suite) {
 			d.Vulnerable = vulnerable
+			d.Signal = signalExportCipherRisk
 
 			return nil
 		}
 	}
 
 	d.Vulnerable = notVulnerable
+	d.Signal = signalNone
 
 	return nil
 }
