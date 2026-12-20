@@ -35,7 +35,8 @@ const (
 
 const probeTimeout = 5 * time.Second
 
-// startTLSFunc and probeSignatureFunc are package-level for deterministic tests.
+// dialContextFunc, startTLSFunc, and probeSignatureFunc are package-level for deterministic tests.
+var dialContextFunc = (&net.Dialer{}).DialContext
 var startTLSFunc = starttls.StartTLS
 var probeSignatureFunc = probeSignature
 
@@ -111,9 +112,8 @@ func probeSignature(ctx context.Context, host, port string, valid bool) (string,
 
 func openAndReadServerHandshake(ctx context.Context, host, port string) (net.Conn, []byte, error) {
 	target := net.JoinHostPort(host, port)
-	dialer := &net.Dialer{}
 
-	conn, err := dialer.DialContext(ctx, "tcp", target)
+	conn, err := dialContextFunc(ctx, "tcp", target)
 	if err != nil {
 		return nil, nil, err
 	}
