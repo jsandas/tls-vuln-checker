@@ -219,12 +219,12 @@ Review scope: 49 files / 8,374 insertions covering the shared TLS capability pro
 
 ## Part 2: Non-Idiomatic Go & Engineering Issues
 
-- [ ] **Eliminate copy-paste duplication & package sprawl.**
+- [x] **Eliminate copy-paste duplication & package sprawl.**
   - `vulnerabilities/poodletls/poodletls.go`, `vulnerabilities/zombiepoodle/zombiepoodle.go`, `vulnerabilities/goldendoodle/goldendoodle.go`, and `vulnerabilities/sleepingpoodle/sleepingpoodle.go` are four identical 67-line files (plus four identical 137-line test files).
   - `const (notVulnerable = "no"; vulnerable = "yes"; testFailed = "error")`, `buildProfile`, `serverNameFromHost`, `isTimeoutError`, `isCBCSuite`, and raw TLS record parsing are copy-pasted across packages with drift (e.g., 3 different `isCBCSuite` implementations in `beast`, `poodlessl`, and `poodlecommon`). Consolidate into an `internal/` package (e.g., `internal/tlsutil` or `internal/result`).
   - Test mocks (`stubConn`, `dummyAddr`, `timeoutErr`, `nonTimeoutNetErr`, `stubNoopStartTLS`) are duplicated across 5+ `*_test.go` files; consolidate into an internal test helper package.
 
-- [ ] **Accept `context.Context` and reusable `*tlsprofile.Profile` in public APIs.**
+- [x] **Accept `context.Context` and reusable `*tlsprofile.Profile` in public APIs.**
   - None of the 15 new `Check(host, port string) error` methods (nor `poodleactive.CheckPaddingOracle`) accept `context.Context`, so callers cannot cancel or supply custom timeouts.
   - Add `CheckContext(ctx context.Context, host, port string) error` (and `CheckWithProfile(profile *tlsprofile.Profile) error` for profile-based checks) to avoid executing 50–100+ redundant TCP connections per check when scanning one host for multiple vulnerabilities.
 
@@ -242,7 +242,7 @@ Review scope: 49 files / 8,374 insertions covering the shared TLS capability pro
   - `vulnerabilities/ticketbleed/ticketbleed.go:41`: Uses `host + ":" + port` instead of `net.JoinHostPort(host, port)` (breaks on IPv6).
   - `vulnerabilities/opossum/opossum.go:75`: Writes `"Host: " + host` without IPv6 brackets or non-80 port.
 
-- [ ] **Fix error handling & network I/O anti-patterns.**
+- [x] **Fix error handling & network I/O anti-patterns.**
   - `vulnerabilities/clientreneg/clientreneg.go:154-156`: Discards the underlying timeout error and returns `errors.New("timeout")`, breaking `errors.Is`/`errors.As`.
   - `vulnerabilities/poodleactive/poodleactive.go:142-160` & `vulnerabilities/robot/robot.go:370`: Check `errors.Is(err, io.EOF)` after `io.ReadFull`, missing `io.ErrUnexpectedEOF`, `syscall.ECONNRESET`, and `syscall.EPIPE` (compare with existing `vulnerabilities/ccs/ccs.go:244-266`).
   - Hardcoded 1s–2s `conn.SetReadDeadline`/`SetWriteDeadline` calls ignore the caller's `ctx.Deadline()`.
@@ -250,7 +250,7 @@ Review scope: 49 files / 8,374 insertions covering the shared TLS capability pro
   - `vulnerabilities/tlsprofile/profiler.go:322-331` & `vulnerabilities/poodleactive/poodleactive.go:69-89`: Redundantly `defer conn.Close()` and `defer tlsConn.Close()` on the same socket.
   - `vulnerabilities/tlsprofile/profiler.go:98-100` & `vulnerabilities/tlsprofile/profiler_test.go:20`: Checking `if ctx == nil` and testing `Build(nil, ...)` with `//nolint:staticcheck` goes against Go's `context` convention (`SA1012`).
 
-- [ ] **Replace package-level mutable globals used for dependency injection.**
+- [x] **Replace package-level mutable globals used for dependency injection.**
   - Expanding `var dialContextFunc`, `var startTLSFunc`, `var profileBuilderFunc`, etc. across 17 packages prevents `t.Parallel()` and creates global test coupling. Inject optional dependencies via struct fields (defaulting to production implementations when `nil`) or functional options.
 
 - [x] **Clean up dead linter exclusions and stale docs.**
