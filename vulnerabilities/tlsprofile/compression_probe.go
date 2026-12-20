@@ -53,7 +53,7 @@ func buildCompressionClientHello(version uint16, host string) ([]byte, error) {
 		SessionId:          []byte{},
 		ServerName:         serverNameFromHost(host),
 		CipherSuites:       simulatorCipherSuitesForVersion(version),
-		CompressionMethods: []uint8{ftls.CompressionNone, 0x01}, // change 0x01 to ftls.CompressionDeflate once defined in ftls package
+		CompressionMethods: []uint8{ftls.CompressionNone, ftls.CompressionDeflate},
 		SupportedPoints:    []uint8{ftls.PointFormatUncompressed},
 		SupportedCurves:    []ftls.CurveID{ftls.X25519, ftls.CurveP256, ftls.CurveP384, ftls.CurveP521},
 		SupportedSignatureAlgorithms: []ftls.SignatureScheme{
