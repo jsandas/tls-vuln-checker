@@ -118,11 +118,11 @@ func probeRenegotiation(ctx context.Context, host, port string) (bool, error) {
 
 func buildClientHello(host string) ([]byte, error) {
 	msg := &ftls.ClientHelloMsg{
-		Vers:               0x0303,
+		Vers:               ftls.VersionTLS12,
 		Random:             fixedRandom,
 		SessionId:          []byte{},
 		ServerName:         serverNameFromHost(host),
-		CipherSuites:       []uint16{0x002F, 0x0035, 0x000A},
+		CipherSuites:       []uint16{ftls.TLS_RSA_WITH_AES_128_CBC_SHA, ftls.TLS_RSA_WITH_AES_256_CBC_SHA, ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA},
 		CompressionMethods: []uint8{ftls.CompressionNone},
 		SupportedPoints:    []uint8{ftls.PointFormatUncompressed},
 		SupportedCurves:    []ftls.CurveID{ftls.X25519, ftls.CurveP256, ftls.CurveP384},

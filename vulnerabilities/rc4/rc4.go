@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -14,10 +15,23 @@ const (
 )
 
 var rc4Suites = []uint16{
-	0x0004, // TLS_RSA_WITH_RC4_128_MD5
-	0x0005, // TLS_RSA_WITH_RC4_128_SHA
-	0xC007, // TLS_ECDHE_ECDSA_WITH_RC4_128_SHA
-	0xC011, // TLS_ECDHE_RSA_WITH_RC4_128_SHA
+	ftls.TLS_RSA_WITH_RC4_128_SHA,
+	ftls.TLS_RSA_EXPORT_WITH_RC4_40_MD5,
+	ftls.TLS_RSA_WITH_RC4_128_MD5,
+	ftls.TLS_RSA_WITH_RC4_128_SHA,
+	ftls.TLS_DH_anon_EXPORT_WITH_RC4_40_MD5,
+	ftls.TLS_DH_anon_WITH_RC4_128_MD5,
+	ftls.TLS_RSA_EXPORT1024_WITH_RC4_56_MD5,
+	ftls.TLS_RSA_EXPORT1024_WITH_RC4_56_SHA,
+	ftls.TLS_DHE_DSS_EXPORT1024_WITH_RC4_56_SHA,
+	ftls.TLS_DHE_DSS_WITH_RC4_128_SHA,
+	ftls.TLS_PSK_WITH_RC4_128_SHA,
+	ftls.TLS_RSA_PSK_WITH_RC4_128_SHA,
+	ftls.TLS_ECDH_ECDSA_WITH_RC4_128_SHA,
+	ftls.TLS_ECDHE_ECDSA_WITH_RC4_128_SHA,
+	ftls.TLS_ECDH_RSA_WITH_RC4_128_SHA,
+	ftls.TLS_ECDHE_RSA_WITH_RC4_128_SHA,
+	ftls.TLS_ECDH_anon_WITH_RC4_128_SHA,
 }
 
 // profileBuilderFunc is package-level for deterministic tests.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -12,9 +13,9 @@ func TestCheckVulnerableWhenSSL3AndCBCSupported(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{tlsprofile.VersionSSL30},
+			SupportedVersions: []uint16{ftls.VersionSSL30},
 			SupportedCipherSuites: map[uint16][]uint16{
-				tlsprofile.VersionSSL30: {0x000A},
+				ftls.VersionSSL30: {ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA},
 			},
 		}, nil
 	}
@@ -36,7 +37,10 @@ func TestCheckNotVulnerableWhenSSL3Unsupported(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{0x0301},
+			SupportedVersions: []uint16{ftls.VersionTLS11},
+			SupportedCipherSuites: map[uint16][]uint16{
+				ftls.VersionTLS11: {ftls.TLS_RSA_WITH_RC4_128_SHA},
+			},
 		}, nil
 	}
 	t.Cleanup(func() { profileBuilderFunc = old })
@@ -57,9 +61,9 @@ func TestCheckNotVulnerableWhenNoCBCSuites(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{tlsprofile.VersionSSL30},
+			SupportedVersions: []uint16{ftls.VersionSSL30},
 			SupportedCipherSuites: map[uint16][]uint16{
-				tlsprofile.VersionSSL30: {0x0005},
+				ftls.VersionSSL30: {ftls.TLS_RSA_WITH_RC4_128_SHA},
 			},
 		}, nil
 	}

@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jsandas/tls-simulator/ftls"
 )
 
 var (
@@ -189,9 +191,9 @@ func newTestTLSServerConfig(t *testing.T) *tls.Config {
 
 	return &tls.Config{
 		Certificates: []tls.Certificate{newSelfSignedRSACert(t)},
-		MinVersion:   tls.VersionTLS12,
-		MaxVersion:   tls.VersionTLS12,
-		CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA},
+		MinVersion:   ftls.VersionTLS12,
+		MaxVersion:   ftls.VersionTLS12,
+		CipherSuites: []uint16{ftls.TLS_RSA_WITH_AES_128_CBC_SHA},
 	}
 }
 

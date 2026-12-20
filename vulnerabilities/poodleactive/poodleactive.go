@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jsandas/starttls-go/starttls"
+	"github.com/jsandas/tls-simulator/ftls"
 )
 
 const (
@@ -76,13 +77,13 @@ func runMalformedRecordProbe(host, port string, mutation mutationKind) (Behavior
 	cfg := &tls.Config{
 		//gosec:disable G402 -- InsecureSkipVerify are intentionally used in this project
 		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS10,
-		MaxVersion:         tls.VersionTLS12,
+		MinVersion:         ftls.VersionTLS10,
+		MaxVersion:         ftls.VersionTLS12,
 		ServerName:         serverNameFromHost(host),
 		CipherSuites: []uint16{
-			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
-			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
-			tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+			ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
+			ftls.TLS_RSA_WITH_AES_256_CBC_SHA,
+			ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
 		},
 	}
 

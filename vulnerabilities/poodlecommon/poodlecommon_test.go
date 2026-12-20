@@ -1,17 +1,17 @@
 package poodlecommon
 
 import (
-	"crypto/tls"
 	"testing"
 
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
 func TestHasTLSCBCSupport(t *testing.T) {
 	p := &tlsprofile.Profile{
-		SupportedVersions: []uint16{tls.VersionTLS12},
+		SupportedVersions: []uint16{ftls.VersionTLS12},
 		SupportedCipherSuites: map[uint16][]uint16{
-			tls.VersionTLS12: {tls.TLS_RSA_WITH_AES_128_CBC_SHA},
+			ftls.VersionTLS12: {ftls.TLS_RSA_WITH_AES_128_CBC_SHA},
 		},
 	}
 
@@ -20,9 +20,9 @@ func TestHasTLSCBCSupport(t *testing.T) {
 	}
 
 	p = &tlsprofile.Profile{
-		SupportedVersions: []uint16{tls.VersionTLS13},
+		SupportedVersions: []uint16{ftls.VersionTLS13},
 		SupportedCipherSuites: map[uint16][]uint16{
-			tls.VersionTLS13: {0x1301},
+			ftls.VersionTLS13: {ftls.TLS_AES_128_GCM_SHA256},
 		},
 	}
 
@@ -32,15 +32,15 @@ func TestHasTLSCBCSupport(t *testing.T) {
 }
 
 func TestIsCBCSuite(t *testing.T) {
-	if !IsCBCSuite(tls.TLS_RSA_WITH_AES_128_CBC_SHA) {
+	if !IsCBCSuite(ftls.TLS_RSA_WITH_AES_128_CBC_SHA) {
 		t.Fatal("expected AES CBC suite to be detected")
 	}
 
-	if !IsCBCSuite(0x000A) {
+	if !IsCBCSuite(ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA) {
 		t.Fatal("expected 3DES CBC legacy suite to be detected")
 	}
 
-	if IsCBCSuite(0x1301) {
+	if IsCBCSuite(ftls.TLS_AES_128_GCM_SHA256) {
 		t.Fatal("expected TLS 1.3 AES_GCM suite to not be treated as CBC")
 	}
 }

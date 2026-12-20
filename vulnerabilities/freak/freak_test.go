@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -13,7 +14,7 @@ func TestCheckVulnerableWhenExportRSASupported(t *testing.T) {
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
 			SupportedCipherSuites: map[uint16][]uint16{
-				0x0301: {0x0003},
+				ftls.VersionTLS10: {ftls.TLS_RSA_EXPORT_WITH_RC4_40_MD5},
 			},
 		}, nil
 	}
@@ -36,7 +37,7 @@ func TestCheckNotVulnerableWhenNoExportRSA(t *testing.T) {
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
 			SupportedCipherSuites: map[uint16][]uint16{
-				0x0303: {0x002F},
+				ftls.VersionTLS13: {ftls.TLS_AES_128_GCM_SHA256},
 			},
 		}, nil
 	}

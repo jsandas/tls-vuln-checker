@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -14,10 +15,10 @@ const (
 )
 
 var exportDHESuites = []uint16{
-	0x0011, // TLS_DHE_DSS_EXPORT_WITH_DES40_CBC_SHA
-	0x0014, // TLS_DHE_RSA_EXPORT_WITH_DES40_CBC_SHA
-	0x0063, // TLS_DHE_DSS_EXPORT1024_WITH_DES_CBC_SHA
-	0x0065, // TLS_DHE_DSS_EXPORT1024_WITH_RC4_56_SHA
+	ftls.TLS_DHE_DSS_EXPORT_WITH_DES40_CBC_SHA,
+	ftls.TLS_DHE_RSA_EXPORT_WITH_DES40_CBC_SHA,
+	ftls.TLS_DHE_DSS_EXPORT1024_WITH_DES_CBC_SHA,
+	ftls.TLS_DHE_DSS_EXPORT1024_WITH_RC4_56_SHA,
 }
 
 // profileBuilderFunc is package-level for deterministic tests.

@@ -86,9 +86,9 @@ func buildServerHelloRecord(t *testing.T, compressionMethod uint8) []byte {
 	t.Helper()
 
 	sh := &ftls.ServerHelloMsg{
-		Vers:              tls.VersionTLS12,
+		Vers:              ftls.VersionTLS12,
 		Random:            make([]byte, 32),
-		CipherSuite:       tls.TLS_RSA_WITH_AES_128_CBC_SHA,
+		CipherSuite:       ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
 		CompressionMethod: compressionMethod,
 	}
 
@@ -107,7 +107,7 @@ func buildServerHelloRecord(t *testing.T, compressionMethod uint8) []byte {
 
 func TestProbeCompressionSupport(t *testing.T) {
 	t.Run("skips SSLv2 and TLS 1.3", func(t *testing.T) {
-		for _, ver := range []uint16{VersionSSL20, tls.VersionTLS13} {
+		for _, ver := range []uint16{ftls.VersionSSL20, ftls.VersionTLS13} {
 			got, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ver)
 			if err != nil {
 				t.Fatalf("unexpected error for version 0x%04x: %v", ver, err)
@@ -129,7 +129,7 @@ func TestProbeCompressionSupport(t *testing.T) {
 		}
 		t.Cleanup(func() { dialContextFunc = oldDial })
 
-		got, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", tls.VersionTLS12)
+		got, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -149,7 +149,7 @@ func TestProbeCompressionSupport(t *testing.T) {
 		}
 		t.Cleanup(func() { dialContextFunc = oldDial })
 
-		got, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", tls.VersionTLS12)
+		got, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -166,7 +166,7 @@ func TestProbeCompressionSupport(t *testing.T) {
 		}
 		t.Cleanup(func() { dialContextFunc = oldDial })
 
-		if _, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", tls.VersionTLS12); err == nil {
+		if _, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12); err == nil {
 			t.Fatal("expected dial error")
 		}
 	})
@@ -181,7 +181,7 @@ func TestProbeCompressionSupport(t *testing.T) {
 		}
 		t.Cleanup(func() { dialContextFunc = oldDial })
 
-		if _, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", tls.VersionTLS12); err == nil {
+		if _, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12); err == nil {
 			t.Fatal("expected alert error")
 		}
 	})
@@ -196,7 +196,7 @@ func TestProbeCompressionSupport(t *testing.T) {
 		}
 		t.Cleanup(func() { dialContextFunc = oldDial })
 
-		_, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", tls.VersionTLS12)
+		_, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12)
 		if err == nil || !strings.Contains(err.Error(), "failed to unmarshal ServerHello") {
 			t.Fatalf("expected unmarshal error, got %v", err)
 		}
@@ -205,7 +205,7 @@ func TestProbeCompressionSupport(t *testing.T) {
 
 func TestBuildCompressionClientHello(t *testing.T) {
 	for _, host := range []string{"example.com", "127.0.0.1"} {
-		rec, err := buildCompressionClientHello(tls.VersionTLS12, host)
+		rec, err := buildCompressionClientHello(ftls.VersionTLS12, host)
 		if err != nil {
 			t.Fatalf("unexpected error for %s: %v", host, err)
 		}

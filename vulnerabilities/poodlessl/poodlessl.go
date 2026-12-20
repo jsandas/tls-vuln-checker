@@ -2,10 +2,10 @@ package poodlessl
 
 import (
 	"context"
-	"crypto/tls"
 	"strings"
 	"time"
 
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -16,9 +16,9 @@ const (
 )
 
 var legacyCBCSuites = map[uint16]struct{}{
-	0x0008: {}, // TLS_RSA_EXPORT_WITH_DES40_CBC_SHA
-	0x0009: {}, // TLS_RSA_WITH_DES_CBC_SHA
-	0x000A: {}, // TLS_RSA_WITH_3DES_EDE_CBC_SHA
+	ftls.TLS_RSA_EXPORT_WITH_DES40_CBC_SHA: {},
+	ftls.TLS_RSA_WITH_DES_CBC_SHA:          {},
+	ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA:     {},
 }
 
 // profileBuilderFunc is package-level for deterministic tests.
@@ -41,13 +41,13 @@ func (p *POODLESSL) Check(host, port string) error {
 		return err
 	}
 
-	if !profile.SupportsVersion(tlsprofile.VersionSSL30) {
+	if !profile.SupportsVersion(ftls.VersionSSL30) {
 		p.Vulnerable = notVulnerable
 
 		return nil
 	}
 
-	suites := profile.CipherSuitesForVersion(tlsprofile.VersionSSL30)
+	suites := profile.CipherSuitesForVersion(ftls.VersionSSL30)
 	for _, suite := range suites {
 		if isCBCSuite(suite) {
 			p.Vulnerable = vulnerable
@@ -62,7 +62,7 @@ func (p *POODLESSL) Check(host, port string) error {
 }
 
 func isCBCSuite(suite uint16) bool {
-	name := tls.CipherSuiteName(suite)
+	name := ftls.CipherToName[suite]
 	if strings.Contains(name, "_CBC_") {
 		return true
 	}

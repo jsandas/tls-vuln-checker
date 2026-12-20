@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -56,7 +57,7 @@ func (b *BEAST) Check(host, port string) error {
 }
 
 func isCBCSuite(suite uint16) bool {
-	name := tls.CipherSuiteName(suite)
+	name := ftls.CipherToName[suite]
 
 	return strings.Contains(name, "_CBC_")
 }

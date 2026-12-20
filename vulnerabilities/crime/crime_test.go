@@ -2,11 +2,11 @@ package crime
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -35,8 +35,8 @@ func TestCheckNotVulnerableWhenCompressionUnsupported(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
-			SupportedVersions:         []uint16{0x0301, 0x0303},
-			CompressionProbedVersions: []uint16{0x0301, 0x0303},
+			SupportedVersions:         []uint16{ftls.VersionTLS10, ftls.VersionTLS12},
+			CompressionProbedVersions: []uint16{ftls.VersionTLS10, ftls.VersionTLS12},
 		}, nil
 	}
 	t.Cleanup(func() { profileBuilderFunc = old })
@@ -57,7 +57,7 @@ func TestCheckFailsWhenCompressionProbeMissing(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{0x0301},
+			SupportedVersions: []uint16{ftls.VersionTLS10},
 		}, nil
 	}
 	t.Cleanup(func() { profileBuilderFunc = old })
@@ -97,8 +97,8 @@ func TestCheckFailsWhenCompressionProbeIncomplete(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
-			SupportedVersions:         []uint16{tls.VersionTLS10, tls.VersionTLS12},
-			CompressionProbedVersions: []uint16{tls.VersionTLS10},
+			SupportedVersions:         []uint16{ftls.VersionTLS10, ftls.VersionTLS12},
+			CompressionProbedVersions: []uint16{ftls.VersionTLS10},
 		}, nil
 	}
 	t.Cleanup(func() { profileBuilderFunc = old })
@@ -119,7 +119,7 @@ func TestCheckNotVulnerableWhenOnlyNonApplicableVersions(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{tlsprofile.VersionSSL20, tls.VersionTLS13},
+			SupportedVersions: []uint16{ftls.VersionSSL20, ftls.VersionTLS13},
 		}, nil
 	}
 	t.Cleanup(func() { profileBuilderFunc = old })
@@ -138,12 +138,12 @@ func TestCheckNotVulnerableWhenOnlyNonApplicableVersions(t *testing.T) {
 
 func TestCountCompressionApplicableVersions(t *testing.T) {
 	versions := []uint16{
-		tlsprofile.VersionSSL20,
-		tlsprofile.VersionSSL30,
-		tls.VersionTLS10,
-		tls.VersionTLS11,
-		tls.VersionTLS12,
-		tls.VersionTLS13,
+		ftls.VersionSSL20,
+		ftls.VersionSSL30,
+		ftls.VersionTLS10,
+		ftls.VersionTLS11,
+		ftls.VersionTLS12,
+		ftls.VersionTLS13,
 	}
 
 	if got := countCompressionApplicableVersions(versions); got != 4 {

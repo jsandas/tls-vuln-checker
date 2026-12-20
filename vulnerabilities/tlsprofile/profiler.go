@@ -12,17 +12,11 @@ import (
 	"time"
 
 	"github.com/jsandas/starttls-go/starttls"
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-simulator/simulator"
 )
 
 const defaultProbeTimeout = 5 * time.Second
-
-const (
-	// VersionSSL20 represents SSL 2.0 for simulator-based probing.
-	VersionSSL20 uint16 = 0x0002
-	// VersionSSL30 represents SSL 3.0 for simulator-based probing.
-	VersionSSL30 uint16 = 0x0300
-)
 
 // dialContextFunc and startTLSFunc are package-level variables so they can be replaced in tests.
 var dialContextFunc = (&net.Dialer{}).DialContext
@@ -123,16 +117,16 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 	}
 
 	versions := []uint16{
-		VersionSSL20,
-		VersionSSL30,
-		tls.VersionTLS10,
-		tls.VersionTLS11,
-		tls.VersionTLS12,
-		tls.VersionTLS13,
+		ftls.VersionSSL20,
+		ftls.VersionSSL30,
+		ftls.VersionTLS10,
+		ftls.VersionTLS11,
+		ftls.VersionTLS12,
+		ftls.VersionTLS13,
 	}
 
 	for _, version := range versions {
-		if version >= tls.VersionTLS10 {
+		if version >= ftls.VersionTLS10 {
 			supported, err := probeVersion(ctx, timeout, host, port, version)
 			if err != nil {
 				mergeVersionError(profile.VersionProbeErrors, version, "go-tls", err)
@@ -156,12 +150,12 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 	}
 
 	for _, version := range profile.SupportedVersions {
-		if version == VersionSSL20 {
+		if version == ftls.VersionSSL20 {
 			// SSLv2 uses 3-byte cipher specs; keep version detection only for now.
 			continue
 		}
 
-		if version > tls.VersionTLS12 {
+		if version > ftls.VersionTLS12 {
 			continue
 		}
 
@@ -281,7 +275,7 @@ func probeCipherSuite(
 }
 
 func probeVersionWithSimulator(host, port string, version uint16) (bool, error) {
-	if version == VersionSSL20 {
+	if version == ftls.VersionSSL20 {
 		target := net.JoinHostPort(host, port)
 		result, err := performSimulatorSSLv2HandshakeFunc(nil, target)
 		if err != nil {
@@ -292,7 +286,7 @@ func probeVersionWithSimulator(host, port string, version uint16) (bool, error) 
 			return false, errors.New("simulator returned nil sslv2 result")
 		}
 
-		return result.Protocol == int(VersionSSL20), nil
+		return result.Protocol == int(ftls.VersionSSL20), nil
 	}
 
 	target := net.JoinHostPort(host, port)
@@ -309,7 +303,7 @@ func probeVersionWithSimulator(host, port string, version uint16) (bool, error) 
 }
 
 func probeCipherSuiteWithSimulator(host, port string, version uint16, suite uint16) (bool, error) {
-	if version == VersionSSL20 {
+	if version == ftls.VersionSSL20 {
 		return false, nil
 	}
 
@@ -408,33 +402,33 @@ func mergeVersionError(errorMap map[uint16]string, version uint16, source string
 }
 
 func simulatorCipherSuitesForVersion(version uint16) []uint16 {
-	if version > tls.VersionTLS12 {
+	if version > ftls.VersionTLS12 {
 		return nil
 	}
 
 	return []uint16{
-		0x0003, // TLS_RSA_EXPORT_WITH_RC4_40_MD5
-		0x0004, // TLS_RSA_WITH_RC4_128_MD5
-		0x0005, // TLS_RSA_WITH_RC4_128_SHA
-		0x0008, // TLS_RSA_EXPORT_WITH_DES40_CBC_SHA
-		0x0009, // TLS_RSA_WITH_DES_CBC_SHA
-		0x000A, // TLS_RSA_WITH_3DES_EDE_CBC_SHA
-		0x002F, // TLS_RSA_WITH_AES_128_CBC_SHA
-		0x0035, // TLS_RSA_WITH_AES_256_CBC_SHA
-		0x0060, // TLS_RSA_EXPORT1024_WITH_RC4_56_MD5
-		0x0061, // TLS_RSA_EXPORT1024_WITH_RC2_CBC_56_MD5
-		0x0062, // TLS_RSA_EXPORT1024_WITH_DES_CBC_SHA
-		0x0064, // TLS_RSA_EXPORT1024_WITH_RC4_56_SHA
-		0xC007, // TLS_ECDHE_ECDSA_WITH_RC4_128_SHA
-		0xC011, // TLS_ECDHE_RSA_WITH_RC4_128_SHA
-		0xC012, // TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA
-		0xC013, // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
-		0xC014, // TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+		ftls.TLS_RSA_EXPORT_WITH_RC4_40_MD5,
+		ftls.TLS_RSA_WITH_RC4_128_MD5,
+		ftls.TLS_RSA_WITH_RC4_128_SHA,
+		ftls.TLS_RSA_EXPORT_WITH_DES40_CBC_SHA,
+		ftls.TLS_RSA_WITH_DES_CBC_SHA,
+		ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+		ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
+		ftls.TLS_RSA_WITH_AES_256_CBC_SHA,
+		ftls.TLS_RSA_EXPORT1024_WITH_RC4_56_MD5,
+		ftls.TLS_RSA_EXPORT1024_WITH_RC2_CBC_56_MD5,
+		ftls.TLS_RSA_EXPORT1024_WITH_DES_CBC_SHA,
+		ftls.TLS_RSA_EXPORT1024_WITH_RC4_56_SHA,
+		ftls.TLS_ECDHE_ECDSA_WITH_RC4_128_SHA,
+		ftls.TLS_ECDHE_RSA_WITH_RC4_128_SHA,
+		ftls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+		ftls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+		ftls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
 	}
 }
 
 func isCompressionProbeVersion(version uint16) bool {
-	if version == VersionSSL20 || version > tls.VersionTLS12 {
+	if version == ftls.VersionSSL20 || version > ftls.VersionTLS12 {
 		return false
 	}
 

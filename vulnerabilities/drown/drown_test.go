@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -12,7 +13,7 @@ func TestCheckVulnerableWhenSSL2Supported(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{tlsprofile.VersionSSL20},
+			SupportedVersions: []uint16{ftls.VersionSSL20},
 		}, nil
 	}
 	t.Cleanup(func() { profileBuilderFunc = old })
@@ -38,7 +39,7 @@ func TestCheckVulnerableWhenExportCipherSupported(t *testing.T) {
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
 			SupportedCipherSuites: map[uint16][]uint16{
-				0x0301: {0x0003},
+				ftls.VersionTLS10: {ftls.TLS_RSA_EXPORT_WITH_RC4_40_MD5},
 			},
 		}, nil
 	}
@@ -64,7 +65,7 @@ func TestCheckNotVulnerableWhenNoSignals(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{0x0303},
+			SupportedVersions: []uint16{ftls.VersionTLS13},
 		}, nil
 	}
 	t.Cleanup(func() { profileBuilderFunc = old })

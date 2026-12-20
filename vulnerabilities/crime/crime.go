@@ -2,11 +2,11 @@ package crime
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jsandas/tls-simulator/ftls"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -68,11 +68,11 @@ func countCompressionApplicableVersions(versions []uint16) int {
 	count := 0
 
 	for _, version := range versions {
-		if version == tlsprofile.VersionSSL20 {
+		if version == ftls.VersionSSL20 {
 			continue
 		}
 
-		if version > tls.VersionTLS12 {
+		if version > ftls.VersionTLS12 {
 			continue
 		}
 
