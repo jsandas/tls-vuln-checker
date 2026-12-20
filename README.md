@@ -38,6 +38,81 @@ Detects weak Debian/OpenSSL key material (CVE-2008-0166) by comparing a certific
 
 > **Note**: This check requires blacklist files to be present at `resources/weakkeys/` (relative to the working directory) or at the path specified by the `WEAKKEY_PATH` environment variable. Run `make setup-local` to download the blacklist files before using this check.
 
+### RC4
+
+Checks whether the target negotiates any RC4-based TLS cipher suite (including export, ECDH/anon/PSK, and SSLv2 RC4 suites), which indicates exposure to known RC4 cryptographic weaknesses.
+
+### BEAST (Risk Condition)
+
+Checks for the protocol/cipher support condition associated with BEAST risk: SSL 3.0 or TLS 1.0 enabled with at least one CBC-mode cipher suite.
+
+### DROWN (Risk Signal)
+
+Checks for DROWN exposure (CVE-2016-0800) by testing SSLv2 support.
+The result includes `Signal` with values:
+- `sslv2_supported` (reports `Vulnerable = "yes"`)
+- `export_cipher_risk` (informational only when SSLv2 is disabled)
+- `none`
+
+### POODLE (SSL)
+
+Checks for the SSL POODLE risk condition: SSLv3 support with at least one CBC-mode cipher suite.
+
+### CRIME
+
+Checks for TLS-level compression support by offering DEFLATE and LZS ahead of Null across both modern AEAD and legacy cipher suites.
+
+### FREAK (Risk Signal)
+
+Checks for export RSA cipher support signals associated with FREAK-risk configurations.
+
+### LOGJAM (Risk Signal)
+
+Checks for export DHE cipher suites and weak finite-field DH group sizes (`<= 1024` bits) extracted from `ServerKeyExchange`.
+The result includes `Signal` (`dhe_export`, `weak_dh_512`, `weak_dh_768`, `weak_dh_1024`, `none`) and `DHGroupBits`.
+
+### POODLE (TLS) (CVE-2014-8730)
+
+Derives the TLS 1.0–1.2 session keys after handshake, sends an encrypted application-data record with a valid MAC and corrupted non-final padding bytes, and flags vulnerable when the server accepts it instead of rejecting with a decrypted fatal alert.
+
+### Zombie POODLE
+
+Derives session keys and sends valid-MAC/invalid-padding and invalid-MAC CBC test vectors on a clean record stream, flagging vulnerable when the server's decrypted rejection behavior for valid-MAC padding errors differs from both invalid-MAC probes.
+
+### GOLDENDOODLE
+
+Derives session keys and sends invalid-MAC CBC test vectors with valid padding, invalid non-final padding bytes, and invalid padding length, flagging vulnerable when decrypted responses leak padding validity despite an invalid MAC.
+
+### Sleeping POODLE
+
+Intercepts and re-encrypts the client's TLS `Finished` handshake record with valid-MAC/invalid-padding and invalid-MAC padding test vectors to detect padding acceptance or MAC-vs-padding error side channels on the handshake record.
+
+### Ticketbleed
+
+Runs the CVE-2016-9244 two-handshake resumption probe: acquires a `NewSessionTicket`, resumes with a 1-byte Session ID, and confirms across two resumption handshakes whether the server echoes a 32-byte Session ID containing non-zero leaked memory bytes.
+
+### Client-Initiated Renegotiation (Active Probe)
+
+Completes an initial TLS 1.0–1.2 handshake, derives traffic keys, sends an encrypted renegotiation `ClientHello` (with RFC 5746 `renegotiation_info` when negotiated), and reports whether the server accepts renegotiation along with `SecureRenegotiation` and `RenegotiationMode`.
+
+### ROBOT (Active Probe)
+
+Negotiates static RSA key exchange (including RSA-GCM and RSA-CBC-SHA256 suites), sends `ClientKeyExchange` + `ChangeCipherSpec` + dummy `Finished` across valid and malformed PKCS#1 v1.5 vectors (all strictly `< N`), and flags vulnerable on confirmed Bleichenbacher oracle differences. Non-RSA servers report `no`.
+
+### Opossum (Active Probe)
+
+Checks for opportunistic TLS upgrade and desynchronization risks (CVE-2025-49812): verifies HTTP `101 Switching Protocols` actually upgrades to TLS (treating implicit TLS ports as `no`), and probes SMTP/IMAP/POP3/FTP STARTTLS ports for pipelined command execution inside TLS.
+
+## Shared TLS Capability Profiler
+
+The project includes a shared profiler at `vulnerabilities/tlsprofile` that probes concurrently with bounded concurrency, context propagation, and unreachable-host error reporting:
+
+- Supported protocol versions (`SSLv2`, `SSLv3`, `TLS 1.0` to `TLS 1.3`)
+- Supported cipher suites for `SSLv3` to `TLS 1.2` (plus SSLv2 cipher specs)
+- Observed finite-field DH prime bit-lengths from `ServerKeyExchange`
+- TLS compression negotiation with DEFLATE/LZS ordered before Null
+- Merged results from both Go-native TLS handshakes and context-aware raw TLS/SSLv2 probing
+
 ## Installation
 
 ```bash
@@ -53,6 +128,21 @@ Current APIs:
 - `ccs.CCSInjection.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error`.
 - `heartbleed.Heartbleed.Check(host, port, tlsVers)` sets `Vulnerable` and `ExtensionEnabled`.
 - `debianweakkey.DebianWeakKey.Check(keysize, modulus)` sets `Vulnerable` to `yes`, `no`, `error`, or `uncommonKey` for unsupported key sizes.
+- `rc4.RC4.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on RC4 TLS/SSLv2 suite support (also provides `CheckContext` and `CheckWithProfile`).
+- `beast.BEAST.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` for the SSL 3.0 / TLS 1.0 + CBC risk condition (also provides `CheckContext` and `CheckWithProfile`).
+- `drown.DROWN.Check(host, port)` sets `Vulnerable` and `Signal` (`sslv2_supported`, `export_cipher_risk`, `none`) based on SSLv2 exposure (also provides `CheckContext` and `CheckWithProfile`).
+- `poodlessl.POODLESSL.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on SSLv3 + CBC support (also provides `CheckContext` and `CheckWithProfile`).
+- `crime.CRIME.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS compression negotiation (also provides `CheckContext` and `CheckWithProfile`).
+- `freak.FREAK.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on export RSA suite support (also provides `CheckContext` and `CheckWithProfile`).
+- `logjam.LOGJAM.Check(host, port)` sets `Vulnerable`, `Signal`, and `DHGroupBits` based on export DHE and weak DH group sizes (also provides `CheckContext` and `CheckWithProfile`).
+- `poodletls.POODLETLS.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active POODLE-TLS (CVE-2014-8730) probe (also provides `CheckContext` and `CheckWithProfile`).
+- `zombiepoodle.ZombiePOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active Zombie POODLE CBC oracle probe (also provides `CheckContext` and `CheckWithProfile`).
+- `goldendoodle.GOLDENDOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active GOLDENDOODLE CBC oracle probe (also provides `CheckContext` and `CheckWithProfile`).
+- `sleepingpoodle.SleepingPOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active Sleeping POODLE `Finished`-record oracle probe (also provides `CheckContext` and `CheckWithProfile`).
+- `ticketbleed.Ticketbleed.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using the two-handshake Ticketbleed resumption probe (also provides `CheckContext`).
+- `clientreneg.ClientInitiatedRenegotiation.Check(host, port)` sets `Vulnerable`, `SecureRenegotiation`, and `RenegotiationMode` using an encrypted renegotiation probe (also provides `CheckContext`).
+- `robot.ROBOT.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on confirmed RSA PKCS#1 v1.5 Bleichenbacher oracle differences (also provides `CheckContext`).
+- `opossum.Opossum.Check(host, port)` sets `Vulnerable`, `Protocol`, and `Signal` based on HTTP TLS-upgrade and STARTTLS desync probing (also provides `CheckContext`).
 
 ```go
 package main

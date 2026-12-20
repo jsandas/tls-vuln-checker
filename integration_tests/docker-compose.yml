@@ -52,3 +52,12 @@ services:
       - "5443:443"
     volumes:
       - ./nginx/1.2.9/sslv2+/nginx.conf:/usr/local/nginx/conf/nginx.conf:ro
+
+  postfix-2.11.0_sslv2-tls12:
+    image: ghcr.io/jsandas/postfix-2.11.0_openssl-1.0.1f
+    ports:
+      - "25:25"
+      - "587:587"
+    environment:
+      - maildomain=mail.example.com
+      - smtp_user=user:pwd
