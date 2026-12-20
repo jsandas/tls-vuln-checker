@@ -2,7 +2,9 @@ package crime
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
@@ -88,5 +90,69 @@ func TestCheckPropagatesProfilerError(t *testing.T) {
 
 	if check.Vulnerable != testFailed {
 		t.Fatalf("expected vulnerable=%s, got %s", testFailed, check.Vulnerable)
+	}
+}
+
+func TestCheckFailsWhenCompressionProbeIncomplete(t *testing.T) {
+	old := profileBuilderFunc
+	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
+		return &tlsprofile.Profile{
+			SupportedVersions:         []uint16{tls.VersionTLS10, tls.VersionTLS12},
+			CompressionProbedVersions: []uint16{tls.VersionTLS10},
+		}, nil
+	}
+	t.Cleanup(func() { profileBuilderFunc = old })
+
+	var check CRIME
+
+	err := check.Check("example.com", "443")
+	if err == nil || !strings.Contains(err.Error(), "compression probe incomplete") {
+		t.Fatalf("expected incomplete compression probe error, got %v", err)
+	}
+
+	if check.Vulnerable != testFailed {
+		t.Fatalf("expected vulnerable=%s, got %s", testFailed, check.Vulnerable)
+	}
+}
+
+func TestCheckNotVulnerableWhenOnlyNonApplicableVersions(t *testing.T) {
+	old := profileBuilderFunc
+	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
+		return &tlsprofile.Profile{
+			SupportedVersions: []uint16{tlsprofile.VersionSSL20, tls.VersionTLS13},
+		}, nil
+	}
+	t.Cleanup(func() { profileBuilderFunc = old })
+
+	var check CRIME
+
+	err := check.Check("example.com", "443")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if check.Vulnerable != notVulnerable {
+		t.Fatalf("expected vulnerable=%s, got %s", notVulnerable, check.Vulnerable)
+	}
+}
+
+func TestCountCompressionApplicableVersions(t *testing.T) {
+	versions := []uint16{
+		tlsprofile.VersionSSL20,
+		tlsprofile.VersionSSL30,
+		tls.VersionTLS10,
+		tls.VersionTLS11,
+		tls.VersionTLS12,
+		tls.VersionTLS13,
+	}
+
+	if got := countCompressionApplicableVersions(versions); got != 4 {
+		t.Fatalf("expected 4 applicable versions, got %d", got)
+	}
+}
+
+func TestBuildProfileValidatesInput(t *testing.T) {
+	if _, err := buildProfile(context.Background(), "", "443"); err == nil {
+		t.Fatal("expected validation error for empty host")
 	}
 }
