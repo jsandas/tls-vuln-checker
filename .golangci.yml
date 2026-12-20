@@ -21,6 +21,9 @@ linters:
   settings:
     errcheck:
       check-type-assertions: true
+    gosec:
+      excludes:
+        - G402 # Bad Cipher Suites and InsecureSkipVerify are intentionally used in this project
 
     revive:
       rules:
