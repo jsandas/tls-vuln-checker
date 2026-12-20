@@ -7,39 +7,50 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
-	"math"
 	"net"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
+
+	"github.com/jsandas/tls-vuln-checker/internal/result"
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 )
 
-const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-
-	defaultCheckTimeout = 15 * time.Second
-
-	recordTypeChangeCipherSpec uint8 = 0x14
-	recordTypeAlert            uint8 = 0x15
-	recordTypeHandshake        uint8 = 0x16
-
-	alertLevelFatal uint8 = 2
-)
-
-// dialContextFunc, startTLSFunc, and probeFunc are package-level for deterministic tests.
-var dialContextFunc = (&net.Dialer{}).DialContext
-var startTLSFunc = starttls.StartTLS
-var probeFunc = probeTicketbleed
+const defaultCheckTimeout = 15 * time.Second
 
 // Ticketbleed checks for CVE-2016-9244 (F5 BIG-IP Session Ticket memory leak).
 type Ticketbleed struct {
-	Vulnerable string `json:"vulnerable"`
+	Vulnerable  string                                                               `json:"vulnerable"`
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
+	StartTLS    func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
+
+	probe func(ctx context.Context, host, port string) (bool, error)
+}
+
+func (t *Ticketbleed) dialFunc() func(context.Context, string, string) (net.Conn, error) {
+	if t != nil && t.DialContext != nil {
+		return t.DialContext
+	}
+
+	return (&net.Dialer{}).DialContext
+}
+
+func (t *Ticketbleed) startTLSFunc() func(context.Context, net.Conn, string) error {
+	if t != nil && t.StartTLS != nil {
+		return t.StartTLS
+	}
+
+	return starttls.StartTLS
+}
+
+func (t *Ticketbleed) probeFn() func(context.Context, string, string) (bool, error) {
+	if t != nil && t.probe != nil {
+		return t.probe
+	}
+
+	return t.probeTicketbleed
 }
 
 // Check runs the two-handshake Ticketbleed (CVE-2016-9244) resumption probe.
@@ -52,17 +63,17 @@ func (t *Ticketbleed) Check(host, port string) error {
 
 // CheckContext runs the Ticketbleed probe using ctx for cancellation and deadlines.
 func (t *Ticketbleed) CheckContext(ctx context.Context, host, port string) error {
-	isVuln, err := probeFunc(ctx, host, port)
+	isVuln, err := t.probeFn()(ctx, host, port)
 	if err != nil {
-		t.Vulnerable = testFailed
+		t.Vulnerable = result.Error
 
 		return err
 	}
 
 	if isVuln {
-		t.Vulnerable = vulnerable
+		t.Vulnerable = result.Vulnerable
 	} else {
-		t.Vulnerable = notVulnerable
+		t.Vulnerable = result.NotVulnerable
 	}
 
 	return nil
@@ -75,8 +86,8 @@ type ticketParams struct {
 	extendedMasterSecret bool
 }
 
-func probeTicketbleed(ctx context.Context, host, port string) (bool, error) {
-	params, err := acquireSessionTicket(ctx, host, port)
+func (t *Ticketbleed) probeTicketbleed(ctx context.Context, host, port string) (bool, error) {
+	params, err := t.acquireSessionTicket(ctx, host, port)
 	if err != nil {
 		var tlsAlert tls.AlertError
 		if errors.As(err, &tlsAlert) {
@@ -90,7 +101,7 @@ func probeTicketbleed(ctx context.Context, host, port string) (bool, error) {
 		return false, nil
 	}
 
-	sid1, sawCert1, err := probeResumption(ctx, host, port, params, []byte{0x01})
+	sid1, sawCert1, err := t.probeResumption(ctx, host, port, params, []byte{0x01})
 	if err != nil {
 		return false, err
 	}
@@ -99,7 +110,7 @@ func probeTicketbleed(ctx context.Context, host, port string) (bool, error) {
 		return false, nil
 	}
 
-	sid2, sawCert2, err := probeResumption(ctx, host, port, params, []byte{0x02})
+	sid2, sawCert2, err := t.probeResumption(ctx, host, port, params, []byte{0x02})
 	if err != nil {
 		return false, err
 	}
@@ -129,14 +140,14 @@ func isAllZero(data []byte) bool {
 	return true
 }
 
-func acquireSessionTicket(ctx context.Context, host, port string) (*ticketParams, error) {
+func (t *Ticketbleed) acquireSessionTicket(ctx context.Context, host, port string) (*ticketParams, error) {
 	target := net.JoinHostPort(host, port)
-	conn, err := dialContextFunc(ctx, "tcp", target)
+	conn, err := t.dialFunc()(ctx, "tcp", target)
 	if err != nil {
 		return nil, err
 	}
 
-	if err = startTLSFunc(ctx, conn, port); err != nil {
+	if err = t.startTLSFunc()(ctx, conn, port); err != nil {
 		_ = conn.Close()
 
 		return nil, err
@@ -148,7 +159,7 @@ func acquireSessionTicket(ctx context.Context, host, port string) (*ticketParams
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS10,
 		MaxVersion:         tls.VersionTLS12,
-		ServerName:         serverNameFromHost(host),
+		ServerName:         tlsutil.ServerNameFromHost(host),
 		ClientSessionCache: tls.NewLRUClientSessionCache(1),
 		CipherSuites:       allGoTLS10to12CipherSuites(),
 	}
@@ -174,7 +185,7 @@ func acquireSessionTicket(ctx context.Context, host, port string) (*ticketParams
 	}, nil
 }
 
-func probeResumption(
+func (t *Ticketbleed) probeResumption(
 	ctx context.Context,
 	host, port string,
 	params *ticketParams,
@@ -186,17 +197,17 @@ func probeResumption(
 	}
 
 	target := net.JoinHostPort(host, port)
-	conn, err := dialContextFunc(ctx, "tcp", target)
+	conn, err := t.dialFunc()(ctx, "tcp", target)
 	if err != nil {
 		return nil, false, err
 	}
 	defer conn.Close()
 
-	if err = startTLSFunc(ctx, conn, port); err != nil {
+	if err = t.startTLSFunc()(ctx, conn, port); err != nil {
 		return nil, false, err
 	}
 
-	if err = applyContextDeadline(conn, ctx); err != nil {
+	if err = tlsutil.ApplyContextDeadline(conn, ctx); err != nil {
 		return nil, false, err
 	}
 
@@ -224,7 +235,7 @@ func buildResumptionClientHello(host string, params *ticketParams, sessionID []b
 		Vers:                 params.version,
 		Random:               random,
 		SessionId:            sessionID,
-		ServerName:           serverNameFromHost(host),
+		ServerName:           tlsutil.ServerNameFromHost(host),
 		CipherSuites:         ciphers,
 		CompressionMethods:   []uint8{ftls.CompressionNone},
 		TicketSupported:      true,
@@ -248,22 +259,11 @@ func buildResumptionClientHello(host string, params *ticketParams, sessionID []b
 		return nil, err
 	}
 
-	if len(helloBytes) > math.MaxUint16 {
-		return nil, fmt.Errorf("client hello too large: %d bytes", len(helloBytes))
-	}
-
-	record := make([]byte, 5+len(helloBytes))
-	record[0] = recordTypeHandshake
-	binary.BigEndian.PutUint16(record[1:3], params.version)
-	binary.BigEndian.PutUint16(record[3:5], uint16(len(helloBytes))) // #nosec G115 -- checked against math.MaxUint16.
-	copy(record[5:], helloBytes)
-
-	return record, nil
+	return tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, params.version, helloBytes)
 }
 
 func readResumptionResponse(conn net.Conn) ([]byte, bool, error) {
 	var (
-		header         [5]byte
 		handshakeBuf   []byte
 		echoedID       []byte
 		gotServerHello bool
@@ -271,20 +271,9 @@ func readResumptionResponse(conn net.Conn) ([]byte, bool, error) {
 	)
 
 	for {
-		if _, err := io.ReadFull(conn, header[:]); err != nil {
-			if gotServerHello && isBenignCloseOrTimeout(err) {
-				return echoedID, sawCertificate, nil
-			}
-
-			return nil, false, err
-		}
-
-		recType := header[0]
-		length := int(binary.BigEndian.Uint16(header[3:5]))
-		payload := make([]byte, length)
-
-		if _, err := io.ReadFull(conn, payload); err != nil {
-			if gotServerHello && isBenignCloseOrTimeout(err) {
+		recType, _, payload, err := tlsutil.ReadTLSRecord(conn)
+		if err != nil {
+			if gotServerHello && tlsutil.IsClosedOrTimeout(err) {
 				return echoedID, sawCertificate, nil
 			}
 
@@ -292,19 +281,19 @@ func readResumptionResponse(conn net.Conn) ([]byte, bool, error) {
 		}
 
 		switch recType {
-		case recordTypeChangeCipherSpec:
+		case tlsutil.RecordTypeChangeCipherSpec:
 			if gotServerHello {
 				return echoedID, sawCertificate, nil
 			}
-		case recordTypeAlert:
-			if len(payload) == 2 && (payload[0] == alertLevelFatal || !gotServerHello) {
+		case tlsutil.RecordTypeAlert:
+			if len(payload) == 2 && (payload[0] == tlsutil.AlertLevelFatal || !gotServerHello) {
 				if gotServerHello {
 					return echoedID, sawCertificate, nil
 				}
 
 				return nil, false, fmt.Errorf("tls alert: level=%d description=%d", payload[0], payload[1])
 			}
-		case recordTypeHandshake:
+		case tlsutil.RecordTypeHandshake:
 			handshakeBuf = append(handshakeBuf, payload...)
 			for len(handshakeBuf) >= 4 {
 				msgType := handshakeBuf[0]
@@ -369,10 +358,10 @@ func (c *ticketTapConn) observeServerBytes(data []byte) {
 		c.serverRecordBuf = c.serverRecordBuf[recTotal:]
 
 		switch recType {
-		case recordTypeHandshake:
+		case tlsutil.RecordTypeHandshake:
 			c.serverHandshakeBuf = append(c.serverHandshakeBuf, body...)
 			c.parseHandshakeMessages()
-		case recordTypeChangeCipherSpec:
+		case tlsutil.RecordTypeChangeCipherSpec:
 			c.serverEncrypted = true
 
 			return
@@ -443,34 +432,4 @@ func allGoTLS10to12CipherSuites() []uint16 {
 	}
 
 	return ids
-}
-
-func serverNameFromHost(host string) string {
-	if ip := net.ParseIP(host); ip != nil {
-		return ""
-	}
-
-	return host
-}
-
-func applyContextDeadline(conn net.Conn, ctx context.Context) error {
-	if deadline, ok := ctx.Deadline(); ok {
-		return conn.SetDeadline(deadline)
-	}
-
-	return nil
-}
-
-func isBenignCloseOrTimeout(err error) bool {
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-
-	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
-		return true
-	}
-
-	var netErr net.Error
-
-	return errors.As(err, &netErr) && netErr.Timeout()
 }

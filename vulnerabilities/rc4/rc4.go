@@ -6,16 +6,11 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/internal/result"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
-const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-
-	defaultCheckTimeout = 15 * time.Second
-)
+const defaultCheckTimeout = 15 * time.Second
 
 var rc4Suites = []uint16{
 	ftls.TLS_RSA_EXPORT_WITH_RC4_40_MD5,
@@ -42,12 +37,18 @@ var sslv2RC4Suites = []uint32{
 	ftls.SSL2_RC4_64_WITH_MD5,
 }
 
-// profileBuilderFunc is package-level for deterministic tests.
-var profileBuilderFunc = buildProfile
-
 // RC4 checks for RC4 cipher suite support (CVE-2013-2566).
 type RC4 struct {
-	Vulnerable string `json:"vulnerable"`
+	Vulnerable     string                 `json:"vulnerable"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+}
+
+func (r *RC4) profileBuilder() tlsprofile.BuilderFunc {
+	if r != nil && r.ProfileBuilder != nil {
+		return r.ProfileBuilder
+	}
+
+	return tlsprofile.Build
 }
 
 // Check reports vulnerable when the server supports any RC4 TLS or SSLv2 suite.
@@ -60,9 +61,9 @@ func (r *RC4) Check(host, port string) error {
 
 // CheckContext reports vulnerable for RC4 cipher support using ctx.
 func (r *RC4) CheckContext(ctx context.Context, host, port string) error {
-	profile, err := profileBuilderFunc(ctx, host, port)
+	profile, err := r.profileBuilder()(ctx, host, port)
 	if err != nil {
-		r.Vulnerable = testFailed
+		r.Vulnerable = result.Error
 
 		return err
 	}
@@ -74,7 +75,7 @@ func (r *RC4) CheckContext(ctx context.Context, host, port string) error {
 func (r *RC4) CheckWithProfile(profile *tlsprofile.Profile) error {
 	for _, suite := range rc4Suites {
 		if profile.SupportsCipherSuite(suite) {
-			r.Vulnerable = vulnerable
+			r.Vulnerable = result.Vulnerable
 
 			return nil
 		}
@@ -82,19 +83,13 @@ func (r *RC4) CheckWithProfile(profile *tlsprofile.Profile) error {
 
 	for _, suite := range sslv2RC4Suites {
 		if profile.SupportsSSLv2CipherSuite(suite) {
-			r.Vulnerable = vulnerable
+			r.Vulnerable = result.Vulnerable
 
 			return nil
 		}
 	}
 
-	r.Vulnerable = notVulnerable
+	r.Vulnerable = result.NotVulnerable
 
 	return nil
-}
-
-func buildProfile(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
-	profiler := tlsprofile.NewProfiler()
-
-	return profiler.Build(ctx, host, port)
 }

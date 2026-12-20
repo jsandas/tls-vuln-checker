@@ -125,8 +125,8 @@ Each vulnerability check is exposed as a small Go type with a `Check` method.
 
 Current APIs:
 
-- `ccs.CCSInjection.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error`.
-- `heartbleed.Heartbleed.Check(host, port, tlsVers)` sets `Vulnerable` and `ExtensionEnabled`.
+- `ccs.CCSInjection.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` (also provides `CheckContext`).
+- `heartbleed.Heartbleed.Check(host, port, tlsVers)` sets `Vulnerable` and `ExtensionEnabled` (also provides `CheckContext`).
 - `debianweakkey.DebianWeakKey.Check(keysize, modulus)` sets `Vulnerable` to `yes`, `no`, `error`, or `uncommonKey` for unsupported key sizes.
 - `rc4.RC4.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on RC4 TLS/SSLv2 suite support (also provides `CheckContext` and `CheckWithProfile`).
 - `beast.BEAST.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` for the SSL 3.0 / TLS 1.0 + CBC risk condition (also provides `CheckContext` and `CheckWithProfile`).

@@ -8,22 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"math/big"
 	"net"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 )
 
 const (
-	recordTypeAlert     uint8 = 0x15
-	recordTypeHandshake uint8 = 0x16
-
-	alertLevelFatal uint8 = 2
-
 	sslv2HeaderLen       = 2
 	sslv2RecordHighBit   = 0x8000
 	maxSSLv2RecordLength = 0x7fff
@@ -96,7 +91,7 @@ func isDHESuite(suite uint16) bool {
 	return slices.Contains(dheCipherSuites, suite)
 }
 
-func performRawTLSHandshake(
+func (p *Profiler) performRawTLSHandshakeDefault(
 	ctx context.Context,
 	timeout time.Duration,
 	host, port string,
@@ -113,17 +108,17 @@ func performRawTLSHandshake(
 	}
 
 	target := net.JoinHostPort(host, port)
-	conn, err := dialContextFunc(probeCtx, "tcp", target)
+	conn, err := p.dialFunc()(probeCtx, "tcp", target)
 	if err != nil {
 		return nil, fmt.Errorf("connection failed: %w", err)
 	}
 	defer conn.Close()
 
-	if err = startTLSFunc(probeCtx, conn, port); err != nil {
+	if err = p.startTLSFunc()(probeCtx, conn, port); err != nil {
 		return nil, fmt.Errorf("starttls: %w", err)
 	}
 
-	if err = applyContextDeadline(conn, probeCtx); err != nil {
+	if err = tlsutil.ApplyContextDeadline(conn, probeCtx); err != nil {
 		return nil, err
 	}
 
@@ -170,11 +165,11 @@ func buildRawClientHelloRecord(
 	case ftls.VersionSSL30:
 		// Omit all extensions for strict SSLv3 compatibility.
 	case ftls.VersionTLS10, ftls.VersionTLS11:
-		clientMsg.ServerName = serverNameFromHost(host)
+		clientMsg.ServerName = tlsutil.ServerNameFromHost(host)
 		clientMsg.SupportedPoints = []uint8{ftls.PointFormatUncompressed}
 		clientMsg.SupportedCurves = []ftls.CurveID{ftls.X25519, ftls.CurveP256, ftls.CurveP384, ftls.CurveP521}
 	case ftls.VersionTLS12:
-		clientMsg.ServerName = serverNameFromHost(host)
+		clientMsg.ServerName = tlsutil.ServerNameFromHost(host)
 		clientMsg.SupportedPoints = []uint8{ftls.PointFormatUncompressed}
 		clientMsg.SupportedCurves = []ftls.CurveID{ftls.X25519, ftls.CurveP256, ftls.CurveP384, ftls.CurveP521}
 		clientMsg.SupportedSignatureAlgorithms = []ftls.SignatureScheme{
@@ -186,7 +181,7 @@ func buildRawClientHelloRecord(
 	case ftls.VersionTLS13:
 		recordVersion = ftls.VersionTLS10
 		clientMsg.Vers = ftls.VersionTLS12
-		clientMsg.ServerName = serverNameFromHost(host)
+		clientMsg.ServerName = tlsutil.ServerNameFromHost(host)
 		clientMsg.SupportedVersions = []uint16{ftls.VersionTLS13}
 		clientMsg.SupportedPoints = []uint8{ftls.PointFormatUncompressed}
 		clientMsg.SupportedCurves = []ftls.CurveID{ftls.X25519, ftls.CurveP256, ftls.CurveP384}
@@ -202,57 +197,30 @@ func buildRawClientHelloRecord(
 		return nil, fmt.Errorf("marshal clienthello: %w", err)
 	}
 
-	return createTLSRecordForVersion(helloBytes, recordVersion)
-}
-
-func createTLSRecordForVersion(handshakeMsg []byte, version uint16) ([]byte, error) {
-	messageLen := len(handshakeMsg)
-	if messageLen > math.MaxUint16 {
-		return nil, fmt.Errorf("handshake message too large: %d bytes", messageLen)
-	}
-
-	record := make([]byte, 5+messageLen)
-	record[0] = recordTypeHandshake
-	binary.BigEndian.PutUint16(record[1:3], version)
-	binary.BigEndian.PutUint16(record[3:5], uint16(messageLen)) // #nosec G115 -- checked against math.MaxUint16 above.
-	copy(record[5:], handshakeMsg)
-
-	return record, nil
+	return tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, recordVersion, helloBytes)
 }
 
 func readRawHandshakeResponse(conn net.Conn) (*rawHandshakeResult, error) {
 	var (
-		header       [5]byte
 		handshakeBuf []byte
 		result       *rawHandshakeResult
 	)
 
 	for {
-		if _, err := io.ReadFull(conn, header[:]); err != nil {
-			if result != nil && isBenignCloseOrTimeout(err) {
+		recType, _, payload, err := tlsutil.ReadTLSRecord(conn)
+		if err != nil {
+			if result != nil && tlsutil.IsClosedOrTimeout(err) {
 				return result, nil
 			}
 
 			return nil, err
 		}
 
-		recType := header[0]
-		length := int(binary.BigEndian.Uint16(header[3:5]))
-		payload := make([]byte, length)
-
-		if _, err := io.ReadFull(conn, payload); err != nil {
-			if result != nil && isBenignCloseOrTimeout(err) {
-				return result, nil
-			}
-
-			return nil, err
-		}
-
-		if recType == recordTypeAlert {
+		if recType == tlsutil.RecordTypeAlert {
 			if len(payload) == 2 {
 				level := payload[0]
 				desc := payload[1]
-				if level == alertLevelFatal || result == nil {
+				if level == tlsutil.AlertLevelFatal || result == nil {
 					return nil, &tlsAlertError{Level: level, Description: desc}
 				}
 
@@ -266,7 +234,7 @@ func readRawHandshakeResponse(conn net.Conn) (*rawHandshakeResult, error) {
 			return nil, fmt.Errorf("tls alert with malformed payload length %d", len(payload))
 		}
 
-		if recType != recordTypeHandshake {
+		if recType != tlsutil.RecordTypeHandshake {
 			continue
 		}
 
@@ -336,7 +304,7 @@ func parseDHPrimeBits(serverKeyExchangeBody []byte) int {
 	return prime.BitLen()
 }
 
-func performRawSSLv2Handshake(
+func (p *Profiler) performRawSSLv2HandshakeDefault(
 	ctx context.Context,
 	timeout time.Duration,
 	host, port string,
@@ -369,17 +337,17 @@ func performRawSSLv2Handshake(
 	copy(record[sslv2HeaderLen:], helloBytes)
 
 	target := net.JoinHostPort(host, port)
-	conn, err := dialContextFunc(probeCtx, "tcp", target)
+	conn, err := p.dialFunc()(probeCtx, "tcp", target)
 	if err != nil {
 		return nil, fmt.Errorf("connection failed: %w", err)
 	}
 	defer conn.Close()
 
-	if err = startTLSFunc(probeCtx, conn, port); err != nil {
+	if err = p.startTLSFunc()(probeCtx, conn, port); err != nil {
 		return nil, fmt.Errorf("starttls: %w", err)
 	}
 
-	if err = applyContextDeadline(conn, probeCtx); err != nil {
+	if err = tlsutil.ApplyContextDeadline(conn, probeCtx); err != nil {
 		return nil, err
 	}
 
@@ -397,7 +365,7 @@ func readRawSSLv2Response(conn net.Conn) (*rawSSLv2Result, error) {
 	}
 
 	if header[0]&0x80 == 0 {
-		if header[0] == recordTypeAlert && header[1] == 0x03 {
+		if header[0] == tlsutil.RecordTypeAlert && header[1] == 0x03 {
 			tail := make([]byte, 5)
 			if _, err := io.ReadFull(conn, tail); err == nil {
 				recLen := binary.BigEndian.Uint16(tail[1:3])
@@ -441,14 +409,6 @@ func readRawSSLv2Response(conn net.Conn) (*rawSSLv2Result, error) {
 	}, nil
 }
 
-func applyContextDeadline(conn net.Conn, ctx context.Context) error {
-	if deadline, ok := ctx.Deadline(); ok {
-		return conn.SetDeadline(deadline)
-	}
-
-	return nil
-}
-
 func isProtocolResponseError(err error) bool {
 	if err == nil {
 		return false
@@ -467,22 +427,4 @@ func isProtocolResponseError(err error) bool {
 	var sslv2Err *ftls.SSLv2Error
 
 	return errors.As(err, &sslv2Err)
-}
-
-func isBenignCloseOrTimeout(err error) bool {
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-
-	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
-		return true
-	}
-
-	return isTimeoutError(err)
-}
-
-func isTimeoutError(err error) bool {
-	var netErr net.Error
-
-	return errors.As(err, &netErr) && netErr.Timeout()
 }

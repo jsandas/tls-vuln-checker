@@ -6,24 +6,25 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/internal/result"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodlecommon"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
-const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-
-	defaultCheckTimeout = 15 * time.Second
-)
-
-// profileBuilderFunc is package-level for deterministic tests.
-var profileBuilderFunc = buildProfile
+const defaultCheckTimeout = 15 * time.Second
 
 // BEAST checks for SSL 3.0 or TLS 1.0 + CBC suite risk conditions (CVE-2011-3389).
 type BEAST struct {
-	Vulnerable string `json:"vulnerable"`
+	Vulnerable     string                 `json:"vulnerable"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+}
+
+func (b *BEAST) profileBuilder() tlsprofile.BuilderFunc {
+	if b != nil && b.ProfileBuilder != nil {
+		return b.ProfileBuilder
+	}
+
+	return tlsprofile.Build
 }
 
 // Check reports vulnerable when SSL 3.0 or TLS 1.0 and a CBC suite are both supported.
@@ -36,9 +37,9 @@ func (b *BEAST) Check(host, port string) error {
 
 // CheckContext reports vulnerable for BEAST risk conditions using ctx.
 func (b *BEAST) CheckContext(ctx context.Context, host, port string) error {
-	profile, err := profileBuilderFunc(ctx, host, port)
+	profile, err := b.profileBuilder()(ctx, host, port)
 	if err != nil {
-		b.Vulnerable = testFailed
+		b.Vulnerable = result.Error
 
 		return err
 	}
@@ -55,20 +56,14 @@ func (b *BEAST) CheckWithProfile(profile *tlsprofile.Profile) error {
 
 		for _, suite := range profile.CipherSuitesForVersion(version) {
 			if poodlecommon.IsCBCSuite(suite) {
-				b.Vulnerable = vulnerable
+				b.Vulnerable = result.Vulnerable
 
 				return nil
 			}
 		}
 	}
 
-	b.Vulnerable = notVulnerable
+	b.Vulnerable = result.NotVulnerable
 
 	return nil
-}
-
-func buildProfile(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
-	profiler := tlsprofile.NewProfiler()
-
-	return profiler.Build(ctx, host, port)
 }

@@ -10,138 +10,112 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
-	"io"
 	"math/big"
-	"net"
 	"testing"
 	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
+	"github.com/jsandas/tls-vuln-checker/internal/result"
+	"github.com/jsandas/tls-vuln-checker/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 )
 
-type dummyAddr string
-
-func (d dummyAddr) Network() string { return "tcp" }
-func (d dummyAddr) String() string  { return string(d) }
-
-type stubConn struct {
-	data []byte
-	pos  int
-}
-
-func (c *stubConn) Read(p []byte) (int, error) {
-	if c.pos >= len(c.data) {
-		return 0, io.EOF
-	}
-
-	n := copy(p, c.data[c.pos:])
-	c.pos += n
-
-	return n, nil
-}
-
-func (c *stubConn) Write(p []byte) (int, error)      { return len(p), nil }
-func (c *stubConn) Close() error                     { return nil }
-func (c *stubConn) LocalAddr() net.Addr              { return dummyAddr("local") }
-func (c *stubConn) RemoteAddr() net.Addr             { return dummyAddr("remote") }
-func (c *stubConn) SetDeadline(time.Time) error      { return nil }
-func (c *stubConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *stubConn) SetWriteDeadline(time.Time) error { return nil }
-
-func buildRecord(recType uint8, payload []byte) []byte {
-	rec := make([]byte, 5+len(payload))
-	rec[0] = recType
-	binary.BigEndian.PutUint16(rec[1:3], ftls.VersionTLS12)
-	binary.BigEndian.PutUint16(rec[3:5], uint16(len(payload)))
-	copy(rec[5:], payload)
-
-	return rec
-}
-
 func TestCheckPatchedAndOracleResponses(t *testing.T) {
-	old := probeVectorFunc
-	t.Cleanup(func() { probeVectorFunc = old })
+	t.Parallel()
 
 	t.Run("uniform alert is not vulnerable", func(t *testing.T) {
-		probeVectorFunc = func(context.Context, string, string, probeVector) (string, error) {
-			return "alert:2:20", nil
-		}
+		t.Parallel()
 
-		var check ROBOT
+		check := ROBOT{
+			probeVector: func(context.Context, string, string, probeVector) (string, error) {
+				return "alert:2:20", nil
+			},
+		}
 		if err := check.Check("example.com", "443"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != notVulnerable {
-			t.Fatalf("expected %s, got %s", notVulnerable, check.Vulnerable)
+		if check.Vulnerable != result.NotVulnerable {
+			t.Fatalf("expected %s, got %s", result.NotVulnerable, check.Vulnerable)
 		}
 	})
 
 	t.Run("strong oracle is vulnerable", func(t *testing.T) {
-		probeVectorFunc = func(_ context.Context, _, _ string, v probeVector) (string, error) {
-			if v == vectorValid {
-				return "alert:2:20", nil
-			}
+		t.Parallel()
 
-			return "alert:2:47", nil
+		check := ROBOT{
+			probeVector: func(_ context.Context, _, _ string, v probeVector) (string, error) {
+				if v == vectorValid {
+					return "alert:2:20", nil
+				}
+
+				return "alert:2:47", nil
+			},
 		}
-
-		var check ROBOT
 		if err := check.Check("example.com", "443"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != vulnerable {
-			t.Fatalf("expected %s, got %s", vulnerable, check.Vulnerable)
+		if check.Vulnerable != result.Vulnerable {
+			t.Fatalf("expected %s, got %s", result.Vulnerable, check.Vulnerable)
 		}
 	})
 
 	t.Run("weak oracle between malformed vectors is vulnerable", func(t *testing.T) {
-		probeVectorFunc = func(_ context.Context, _, _ string, v probeVector) (string, error) {
-			if v == vectorBadBlockType {
-				return "closed", nil
-			}
+		t.Parallel()
 
-			return "alert:2:20", nil
+		check := ROBOT{
+			probeVector: func(_ context.Context, _, _ string, v probeVector) (string, error) {
+				if v == vectorBadBlockType {
+					return "closed", nil
+				}
+
+				return "alert:2:20", nil
+			},
 		}
-
-		var check ROBOT
 		if err := check.Check("example.com", "443"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != vulnerable {
-			t.Fatalf("expected %s, got %s", vulnerable, check.Vulnerable)
+		if check.Vulnerable != result.Vulnerable {
+			t.Fatalf("expected %s, got %s", result.Vulnerable, check.Vulnerable)
 		}
 	})
 
 	t.Run("non-RSA server returns no without error", func(t *testing.T) {
-		probeVectorFunc = func(context.Context, string, string, probeVector) (string, error) {
-			return "", errRSANotSupported
-		}
+		t.Parallel()
 
-		var check ROBOT
+		check := ROBOT{
+			probeVector: func(context.Context, string, string, probeVector) (string, error) {
+				return "", errRSANotSupported
+			},
+		}
 		if err := check.Check("example.com", "443"); err != nil {
 			t.Fatalf("expected nil error on non-RSA server, got %v", err)
 		}
-		if check.Vulnerable != notVulnerable {
-			t.Fatalf("expected %s, got %s", notVulnerable, check.Vulnerable)
+		if check.Vulnerable != result.NotVulnerable {
+			t.Fatalf("expected %s, got %s", result.NotVulnerable, check.Vulnerable)
 		}
 	})
 
 	t.Run("transport error returns error", func(t *testing.T) {
-		probeVectorFunc = func(context.Context, string, string, probeVector) (string, error) {
-			return "", errors.New("connection refused")
-		}
+		t.Parallel()
 
-		var check ROBOT
+		check := ROBOT{
+			probeVector: func(context.Context, string, string, probeVector) (string, error) {
+				return "", errors.New("connection refused")
+			},
+		}
 		if err := check.Check("example.com", "443"); err == nil {
 			t.Fatal("expected transport error")
 		}
-		if check.Vulnerable != testFailed {
-			t.Fatalf("expected %s, got %s", testFailed, check.Vulnerable)
+		if check.Vulnerable != result.Error {
+			t.Fatalf("expected %s, got %s", result.Error, check.Vulnerable)
 		}
 	})
 }
 
 func TestAllVectorsStrictlyLessThanModulus(t *testing.T) {
+	t.Parallel()
+
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate rsa key: %v", err)
@@ -167,6 +141,8 @@ func TestAllVectorsStrictlyLessThanModulus(t *testing.T) {
 }
 
 func TestBuildKeyExchangeFlightIncludesCCSAndFinished(t *testing.T) {
+	t.Parallel()
+
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate rsa key: %v", err)
@@ -186,12 +162,14 @@ func TestBuildKeyExchangeFlightIncludesCCSAndFinished(t *testing.T) {
 		pos += 5 + length
 	}
 
-	if len(types) != 3 || types[0] != recordTypeHandshake || types[1] != recordTypeChangeCipherSpec || types[2] != recordTypeHandshake {
+	if len(types) != 3 || types[0] != tlsutil.RecordTypeHandshake || types[1] != tlsutil.RecordTypeChangeCipherSpec || types[2] != tlsutil.RecordTypeHandshake {
 		t.Fatalf("expected [Handshake, CCS, Handshake], got %v", types)
 	}
 }
 
 func TestWaitForServerHandshakeReassemblesFragmentedCert(t *testing.T) {
+	t.Parallel()
+
 	sh := &ftls.ServerHelloMsg{
 		Vers:              ftls.VersionTLS12,
 		Random:            make([]byte, 32),
@@ -211,17 +189,17 @@ func TestWaitForServerHandshakeReassemblesFragmentedCert(t *testing.T) {
 
 	doneMsg := []byte{handshakeTypeServerDone, 0x00, 0x00, 0x00}
 	stream := append(
-		buildRecord(recordTypeHandshake, shBytes),
+		testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, shBytes),
 		append(
-			buildRecord(recordTypeHandshake, certMsg[:11]),
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, certMsg[:11]),
 			append(
-				buildRecord(recordTypeHandshake, certMsg[11:]),
-				buildRecord(recordTypeHandshake, doneMsg)...,
+				testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, certMsg[11:]),
+				testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, doneMsg)...,
 			)...,
 		)...,
 	)
 
-	info, err := waitForServerHandshake(context.Background(), &stubConn{data: stream})
+	info, err := waitForServerHandshake(context.Background(), &testutil.StubConn{Data: stream})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -236,6 +214,8 @@ func TestWaitForServerHandshakeReassemblesFragmentedCert(t *testing.T) {
 }
 
 func TestExtractECDSACertReturnsNotSupported(t *testing.T) {
+	t.Parallel()
+
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate ecdsa key: %v", err)
@@ -270,6 +250,8 @@ func TestExtractECDSACertReturnsNotSupported(t *testing.T) {
 }
 
 func TestBuildClientHelloSNI(t *testing.T) {
+	t.Parallel()
+
 	hostHello, err := buildClientHello("example.com")
 	if err != nil {
 		t.Fatalf("buildClientHello host: %v", err)

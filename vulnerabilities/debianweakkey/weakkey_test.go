@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"testing"
+
+	"github.com/jsandas/tls-vuln-checker/internal/result"
 )
 
 const weak1024 = `
@@ -112,8 +114,8 @@ func TestWeakKeyBad1024(t *testing.T) {
 	mod := fmt.Sprintf("%x", pk.N)
 	r.Check(ks, mod)
 
-	if r.Vulnerable != vulnerable {
-		t.Errorf("Did not detect weak key, got: %v, want: %v.", r.Vulnerable, vulnerable)
+	if r.Vulnerable != result.Vulnerable {
+		t.Errorf("Did not detect weak key, got: %v, want: %v.", r.Vulnerable, result.Vulnerable)
 	}
 }
 
@@ -137,8 +139,8 @@ func TestWeakKeyBad2048(t *testing.T) {
 	mod := fmt.Sprintf("%x", pk.N)
 	r.Check(ks, mod)
 
-	if r.Vulnerable != vulnerable {
-		t.Errorf("Did not detect weak key, got: %v, want: %v.", r.Vulnerable, vulnerable)
+	if r.Vulnerable != result.Vulnerable {
+		t.Errorf("Did not detect weak key, got: %v, want: %v.", r.Vulnerable, result.Vulnerable)
 	}
 }
 
@@ -162,8 +164,8 @@ func TestWeakKeyGood2048(t *testing.T) {
 	mod := fmt.Sprintf("%x", pk.N)
 	r.Check(ks, mod)
 
-	if r.Vulnerable == vulnerable {
-		t.Errorf("Did not detect weak key, got: %v, want: %v.", r.Vulnerable, notVulnerable)
+	if r.Vulnerable == result.Vulnerable {
+		t.Errorf("Did not detect weak key, got: %v, want: %v.", r.Vulnerable, result.NotVulnerable)
 	}
 }
 

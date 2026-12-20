@@ -6,51 +6,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"net"
 	"testing"
-	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
+	"github.com/jsandas/tls-vuln-checker/internal/result"
+	"github.com/jsandas/tls-vuln-checker/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 )
-
-type dummyAddr string
-
-func (d dummyAddr) Network() string { return "tcp" }
-func (d dummyAddr) String() string  { return string(d) }
-
-type stubConn struct {
-	data []byte
-	pos  int
-}
-
-func (c *stubConn) Read(p []byte) (int, error) {
-	if c.pos >= len(c.data) {
-		return 0, io.EOF
-	}
-
-	n := copy(p, c.data[c.pos:])
-	c.pos += n
-
-	return n, nil
-}
-
-func (c *stubConn) Write(p []byte) (int, error)      { return len(p), nil }
-func (c *stubConn) Close() error                     { return nil }
-func (c *stubConn) LocalAddr() net.Addr              { return dummyAddr("local") }
-func (c *stubConn) RemoteAddr() net.Addr             { return dummyAddr("remote") }
-func (c *stubConn) SetDeadline(time.Time) error      { return nil }
-func (c *stubConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *stubConn) SetWriteDeadline(time.Time) error { return nil }
-
-func buildRecord(recType uint8, payload []byte) []byte {
-	rec := make([]byte, 5+len(payload))
-	rec[0] = recType
-	binary.BigEndian.PutUint16(rec[1:3], ftls.VersionTLS12)
-	binary.BigEndian.PutUint16(rec[3:5], uint16(len(payload)))
-	copy(rec[5:], payload)
-
-	return rec
-}
 
 func buildServerHello(t *testing.T, sessionID []byte) []byte {
 	t.Helper()
@@ -71,45 +34,55 @@ func buildServerHello(t *testing.T, sessionID []byte) []byte {
 	return raw
 }
 
-func TestCheckDelegatesToProbeFunc(t *testing.T) {
-	old := probeFunc
-	t.Cleanup(func() { probeFunc = old })
+func TestCheckDelegatesToProbe(t *testing.T) {
+	t.Parallel()
 
 	t.Run("vulnerable", func(t *testing.T) {
-		probeFunc = func(context.Context, string, string) (bool, error) { return true, nil }
-		var tb Ticketbleed
+		t.Parallel()
+
+		tb := Ticketbleed{
+			probe: func(context.Context, string, string) (bool, error) { return true, nil },
+		}
 		if err := tb.Check("example.com", "443"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if tb.Vulnerable != vulnerable {
-			t.Fatalf("expected %s, got %s", vulnerable, tb.Vulnerable)
+		if tb.Vulnerable != result.Vulnerable {
+			t.Fatalf("expected %s, got %s", result.Vulnerable, tb.Vulnerable)
 		}
 	})
 
 	t.Run("not vulnerable", func(t *testing.T) {
-		probeFunc = func(context.Context, string, string) (bool, error) { return false, nil }
-		var tb Ticketbleed
+		t.Parallel()
+
+		tb := Ticketbleed{
+			probe: func(context.Context, string, string) (bool, error) { return false, nil },
+		}
 		if err := tb.Check("example.com", "443"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if tb.Vulnerable != notVulnerable {
-			t.Fatalf("expected %s, got %s", notVulnerable, tb.Vulnerable)
+		if tb.Vulnerable != result.NotVulnerable {
+			t.Fatalf("expected %s, got %s", result.NotVulnerable, tb.Vulnerable)
 		}
 	})
 
 	t.Run("error", func(t *testing.T) {
-		probeFunc = func(context.Context, string, string) (bool, error) { return false, errors.New("boom") }
-		var tb Ticketbleed
+		t.Parallel()
+
+		tb := Ticketbleed{
+			probe: func(context.Context, string, string) (bool, error) { return false, errors.New("boom") },
+		}
 		if err := tb.Check("example.com", "443"); err == nil {
 			t.Fatal("expected error")
 		}
-		if tb.Vulnerable != testFailed {
-			t.Fatalf("expected %s, got %s", testFailed, tb.Vulnerable)
+		if tb.Vulnerable != result.Error {
+			t.Fatalf("expected %s, got %s", result.Error, tb.Vulnerable)
 		}
 	})
 }
 
 func TestIsLeakedSessionID(t *testing.T) {
+	t.Parallel()
+
 	leaked := make([]byte, 32)
 	leaked[0] = 0x01
 	leaked[1] = 0xde
@@ -139,6 +112,8 @@ func TestIsLeakedSessionID(t *testing.T) {
 }
 
 func TestParseNewSessionTicket(t *testing.T) {
+	t.Parallel()
+
 	ticket := []byte("f5-bigip-session-ticket")
 	body := make([]byte, 6+len(ticket))
 	binary.BigEndian.PutUint32(body[0:4], 300)
@@ -156,6 +131,8 @@ func TestParseNewSessionTicket(t *testing.T) {
 }
 
 func TestTicketTapConnReassemblesFragmentedTicket(t *testing.T) {
+	t.Parallel()
+
 	ticket := []byte("fragmented-ticket-bytes")
 	body := make([]byte, 6+len(ticket))
 	binary.BigEndian.PutUint32(body[0:4], 600)
@@ -167,11 +144,11 @@ func TestTicketTapConnReassemblesFragmentedTicket(t *testing.T) {
 	nst[3] = byte(len(body))
 	copy(nst[4:], body)
 
-	rec1 := buildRecord(recordTypeHandshake, nst[:10])
-	rec2 := buildRecord(recordTypeHandshake, nst[10:])
-	ccs := buildRecord(recordTypeChangeCipherSpec, []byte{0x01})
+	rec1 := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, nst[:10])
+	rec2 := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, nst[10:])
+	ccs := testutil.BuildTLSRecord(t, tlsutil.RecordTypeChangeCipherSpec, ftls.VersionTLS12, []byte{0x01})
 
-	tap := &ticketTapConn{Conn: &stubConn{data: append(append(rec1, rec2...), ccs...)}}
+	tap := &ticketTapConn{Conn: &testutil.StubConn{Data: append(append(rec1, rec2...), ccs...)}}
 	buf := make([]byte, 128)
 	for {
 		_, err := tap.Read(buf)
@@ -193,16 +170,20 @@ func TestTicketTapConnReassemblesFragmentedTicket(t *testing.T) {
 }
 
 func TestReadResumptionResponse(t *testing.T) {
+	t.Parallel()
+
 	t.Run("resumed with 32-byte leaked session ID", func(t *testing.T) {
+		t.Parallel()
+
 		sid := make([]byte, 32)
 		sid[0] = 0x01
 		sid[5] = 0x42
 		data := append(
-			buildRecord(recordTypeHandshake, buildServerHello(t, sid)),
-			buildRecord(recordTypeChangeCipherSpec, []byte{0x01})...,
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, buildServerHello(t, sid)),
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeChangeCipherSpec, ftls.VersionTLS12, []byte{0x01})...,
 		)
 
-		got, sawCert, err := readResumptionResponse(&stubConn{data: data})
+		got, sawCert, err := readResumptionResponse(&testutil.StubConn{Data: data})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -215,16 +196,18 @@ func TestReadResumptionResponse(t *testing.T) {
 	})
 
 	t.Run("full handshake sets sawCertificate", func(t *testing.T) {
+		t.Parallel()
+
 		sid := make([]byte, 32)
 		sid[0] = 0x01
 		sid[5] = 0x42
 		cert := []byte{ftls.TypeCertificate, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00}
 		data := append(
-			buildRecord(recordTypeHandshake, buildServerHello(t, sid)),
-			buildRecord(recordTypeHandshake, cert)...,
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, buildServerHello(t, sid)),
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, cert)...,
 		)
 
-		_, sawCert, err := readResumptionResponse(&stubConn{data: data})
+		_, sawCert, err := readResumptionResponse(&testutil.StubConn{Data: data})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -232,14 +215,4 @@ func TestReadResumptionResponse(t *testing.T) {
 			t.Fatal("expected sawCert=true")
 		}
 	})
-}
-
-func TestServerNameFromHostIPv6(t *testing.T) {
-	if got := serverNameFromHost("::1"); got != "" {
-		t.Fatalf("expected empty SNI for IPv6, got %q", got)
-	}
-
-	if got := serverNameFromHost("example.com"); got != "example.com" {
-		t.Fatalf("expected example.com, got %q", got)
-	}
 }

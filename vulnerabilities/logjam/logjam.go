@@ -6,14 +6,11 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/internal/result"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
 const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-
 	defaultCheckTimeout = 15 * time.Second
 	weakDHBitThreshold  = 1024
 )
@@ -33,14 +30,20 @@ var exportDHESuites = []uint16{
 	ftls.TLS_DHE_DSS_EXPORT1024_WITH_RC4_56_SHA,
 }
 
-// profileBuilderFunc is package-level for deterministic tests.
-var profileBuilderFunc = buildProfile
-
 // LOGJAM checks for export DHE cipher suites and weak finite-field DH group sizes (CVE-2015-4000).
 type LOGJAM struct {
-	Vulnerable  string `json:"vulnerable"`
-	Signal      string `json:"signal,omitempty"`
-	DHGroupBits int    `json:"dhGroupBits,omitempty"`
+	Vulnerable     string                 `json:"vulnerable"`
+	Signal         string                 `json:"signal,omitempty"`
+	DHGroupBits    int                    `json:"dhGroupBits,omitempty"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+}
+
+func (l *LOGJAM) profileBuilder() tlsprofile.BuilderFunc {
+	if l != nil && l.ProfileBuilder != nil {
+		return l.ProfileBuilder
+	}
+
+	return tlsprofile.Build
 }
 
 // Check reports vulnerable when export DHE suites or weak DH primes (<= 1024 bits) are supported.
@@ -53,9 +56,9 @@ func (l *LOGJAM) Check(host, port string) error {
 
 // CheckContext reports vulnerable for LOGJAM exposure using ctx.
 func (l *LOGJAM) CheckContext(ctx context.Context, host, port string) error {
-	profile, err := profileBuilderFunc(ctx, host, port)
+	profile, err := l.profileBuilder()(ctx, host, port)
 	if err != nil {
-		l.Vulnerable = testFailed
+		l.Vulnerable = result.Error
 		l.Signal = signalNone
 		l.DHGroupBits = 0
 
@@ -72,7 +75,7 @@ func (l *LOGJAM) CheckWithProfile(profile *tlsprofile.Profile) error {
 
 	for _, suite := range exportDHESuites {
 		if profile.SupportsCipherSuite(suite) {
-			l.Vulnerable = vulnerable
+			l.Vulnerable = result.Vulnerable
 			l.Signal = signalDHEExport
 
 			return nil
@@ -80,7 +83,7 @@ func (l *LOGJAM) CheckWithProfile(profile *tlsprofile.Profile) error {
 	}
 
 	if minBits > 0 && minBits <= weakDHBitThreshold {
-		l.Vulnerable = vulnerable
+		l.Vulnerable = result.Vulnerable
 		switch {
 		case minBits <= 512:
 			l.Signal = signalWeakDH512
@@ -93,14 +96,8 @@ func (l *LOGJAM) CheckWithProfile(profile *tlsprofile.Profile) error {
 		return nil
 	}
 
-	l.Vulnerable = notVulnerable
+	l.Vulnerable = result.NotVulnerable
 	l.Signal = signalNone
 
 	return nil
-}
-
-func buildProfile(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
-	profiler := tlsprofile.NewProfiler()
-
-	return profiler.Build(ctx, host, port)
 }

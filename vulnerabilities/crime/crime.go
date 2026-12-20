@@ -8,23 +8,24 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/internal/result"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
-const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-
-	defaultCheckTimeout = 15 * time.Second
-)
-
-// profileBuilderFunc is package-level for deterministic tests.
-var profileBuilderFunc = buildProfile
+const defaultCheckTimeout = 15 * time.Second
 
 // CRIME checks for TLS-level compression support (CVE-2012-4929).
 type CRIME struct {
-	Vulnerable string `json:"vulnerable"`
+	Vulnerable     string                 `json:"vulnerable"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+}
+
+func (c *CRIME) profileBuilder() tlsprofile.BuilderFunc {
+	if c != nil && c.ProfileBuilder != nil {
+		return c.ProfileBuilder
+	}
+
+	return tlsprofile.Build
 }
 
 // Check reports vulnerable when TLS compression is negotiated during probing.
@@ -37,9 +38,9 @@ func (c *CRIME) Check(host, port string) error {
 
 // CheckContext reports vulnerable for TLS compression support using ctx.
 func (c *CRIME) CheckContext(ctx context.Context, host, port string) error {
-	profile, err := profileBuilderFunc(ctx, host, port)
+	profile, err := c.profileBuilder()(ctx, host, port)
 	if err != nil {
-		c.Vulnerable = testFailed
+		c.Vulnerable = result.Error
 
 		return err
 	}
@@ -49,21 +50,27 @@ func (c *CRIME) CheckContext(ctx context.Context, host, port string) error {
 
 // CheckWithProfile evaluates an already-collected TLS profile for CRIME exposure.
 func (c *CRIME) CheckWithProfile(profile *tlsprofile.Profile) error {
+	if profile == nil {
+		c.Vulnerable = result.Error
+
+		return errors.New("profile is required")
+	}
+
 	if profile.CompressionSupported {
-		c.Vulnerable = vulnerable
+		c.Vulnerable = result.Vulnerable
 
 		return nil
 	}
 
 	applicable := countCompressionApplicableVersions(profile.SupportedVersions)
 	if applicable > 0 && len(profile.CompressionProbedVersions) == 0 {
-		c.Vulnerable = testFailed
+		c.Vulnerable = result.Error
 
 		return errors.New("unable to determine tls compression support")
 	}
 
 	if applicable > 0 && len(profile.CompressionProbedVersions) < applicable {
-		c.Vulnerable = testFailed
+		c.Vulnerable = result.Error
 
 		return fmt.Errorf(
 			"compression probe incomplete: succeeded=%d expected=%d",
@@ -72,7 +79,7 @@ func (c *CRIME) CheckWithProfile(profile *tlsprofile.Profile) error {
 		)
 	}
 
-	c.Vulnerable = notVulnerable
+	c.Vulnerable = result.NotVulnerable
 
 	return nil
 }
@@ -93,10 +100,4 @@ func countCompressionApplicableVersions(versions []uint16) int {
 	}
 
 	return count
-}
-
-func buildProfile(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
-	profiler := tlsprofile.NewProfiler()
-
-	return profiler.Build(ctx, host, port)
 }

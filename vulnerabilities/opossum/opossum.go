@@ -5,20 +5,17 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"io"
 	"net"
 	"net/textproto"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/jsandas/tls-vuln-checker/internal/result"
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 )
 
 const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-
 	defaultCheckTimeout = 10 * time.Second
 	postTLSReadTimeout  = 500 * time.Millisecond
 )
@@ -37,14 +34,20 @@ const (
 	signalSTARTTLSCommandInjection = "starttls_command_injection"
 )
 
-// dialContextFunc is package-level for deterministic tests.
-var dialContextFunc = (&net.Dialer{}).DialContext
-
 // Opossum checks for opportunistic TLS upgrade / desynchronization exposure (CVE-2025-49812).
 type Opossum struct {
-	Vulnerable string `json:"vulnerable"`
-	Protocol   string `json:"protocol,omitempty"`
-	Signal     string `json:"signal,omitempty"`
+	Vulnerable  string                                                               `json:"vulnerable"`
+	Protocol    string                                                               `json:"protocol,omitempty"`
+	Signal      string                                                               `json:"signal,omitempty"`
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
+}
+
+func (o *Opossum) dialFunc() func(context.Context, string, string) (net.Conn, error) {
+	if o != nil && o.DialContext != nil {
+		return o.DialContext
+	}
+
+	return (&net.Dialer{}).DialContext
 }
 
 // Check probes the target for HTTP Upgrade: TLS/* acceptance or STARTTLS command injection.
@@ -101,42 +104,42 @@ func (o *Opossum) checkSMTP(ctx context.Context, host, port string) error {
 	o.Protocol = protocolSMTP
 	o.Signal = signalNone
 
-	conn, err := dialContextFunc(ctx, "tcp", net.JoinHostPort(host, port))
+	conn, err := o.dialFunc()(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
-		o.Vulnerable = testFailed
+		o.Vulnerable = result.Error
 
 		return err
 	}
 	defer conn.Close()
 
-	if err = applyDeadline(conn, ctx, 2*time.Second); err != nil {
-		o.Vulnerable = testFailed
+	if err = tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
+		o.Vulnerable = result.Error
 
 		return err
 	}
 
 	reader := bufio.NewReader(conn)
 	if err = waitForGreeting(reader, "220 "); err != nil {
-		o.Vulnerable = testFailed
+		o.Vulnerable = result.Error
 
 		return err
 	}
 
 	if _, err = conn.Write([]byte("EHLO tlstools.com\r\n")); err != nil {
-		o.Vulnerable = testFailed
+		o.Vulnerable = result.Error
 
 		return err
 	}
 
 	supportsSTARTTLS, err := readSMTPEHLO(reader)
 	if err != nil {
-		o.Vulnerable = testFailed
+		o.Vulnerable = result.Error
 
 		return err
 	}
 
 	if !supportsSTARTTLS {
-		o.Vulnerable = notVulnerable
+		o.Vulnerable = result.NotVulnerable
 
 		return nil
 	}
@@ -179,23 +182,23 @@ func (o *Opossum) checkSTARTTLSDesync(ctx context.Context, host, port string, sp
 	o.Protocol = spec.protocol
 	o.Signal = signalNone
 
-	conn, err := dialContextFunc(ctx, "tcp", net.JoinHostPort(host, port))
+	conn, err := o.dialFunc()(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
-		o.Vulnerable = testFailed
+		o.Vulnerable = result.Error
 
 		return err
 	}
 	defer conn.Close()
 
-	if err = applyDeadline(conn, ctx, 2*time.Second); err != nil {
-		o.Vulnerable = testFailed
+	if err = tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
+		o.Vulnerable = result.Error
 
 		return err
 	}
 
 	reader := bufio.NewReader(conn)
 	if err = waitForGreeting(reader, spec.greetPrefix); err != nil {
-		o.Vulnerable = testFailed
+		o.Vulnerable = result.Error
 
 		return err
 	}
@@ -211,26 +214,26 @@ func (o *Opossum) runSTARTTLSPipelineProbe(
 	spec starttlsSpec,
 ) error {
 	if _, err := conn.Write([]byte(spec.pipelinedCmds)); err != nil {
-		o.Vulnerable = testFailed
+		o.Vulnerable = result.Error
 
 		return err
 	}
 
 	line, err := reader.ReadString('\n')
 	if err != nil {
-		if isClosedConnection(err) {
-			o.Vulnerable = notVulnerable
+		if tlsutil.IsConnectionClosed(err) {
+			o.Vulnerable = result.NotVulnerable
 
 			return nil
 		}
 
-		o.Vulnerable = testFailed
+		o.Vulnerable = result.Error
 
 		return err
 	}
 
 	if !strings.HasPrefix(line, spec.acceptPrefix) {
-		o.Vulnerable = notVulnerable
+		o.Vulnerable = result.NotVulnerable
 
 		return nil
 	}
@@ -239,17 +242,17 @@ func (o *Opossum) runSTARTTLSPipelineProbe(
 		//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS10,
-		ServerName:         serverNameFromHost(host),
+		ServerName:         tlsutil.ServerNameFromHost(host),
 	})
 
 	if err = tlsConn.HandshakeContext(ctx); err != nil {
-		o.Vulnerable = notVulnerable
+		o.Vulnerable = result.NotVulnerable
 
 		return nil
 	}
 
-	if err = applyDeadline(tlsConn, ctx, postTLSReadTimeout); err != nil {
-		o.Vulnerable = notVulnerable
+	if err = tlsutil.ApplyDeadline(tlsConn, ctx, postTLSReadTimeout); err != nil {
+		o.Vulnerable = result.NotVulnerable
 
 		return nil
 	}
@@ -257,19 +260,19 @@ func (o *Opossum) runSTARTTLSPipelineProbe(
 	tlsReader := bufio.NewReader(tlsConn)
 	reply, readErr := tlsReader.ReadString('\n')
 	if readErr != nil && len(reply) == 0 {
-		o.Vulnerable = notVulnerable
+		o.Vulnerable = result.NotVulnerable
 
 		return nil
 	}
 
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(reply)), strings.ToUpper(spec.injectPrefix)) {
-		o.Vulnerable = vulnerable
+		o.Vulnerable = result.Vulnerable
 		o.Signal = signalSTARTTLSCommandInjection
 
 		return nil
 	}
 
-	o.Vulnerable = notVulnerable
+	o.Vulnerable = result.NotVulnerable
 
 	return nil
 }
@@ -293,7 +296,7 @@ func (o *Opossum) checkHTTPUpgrade(ctx context.Context, host, port string) error
 
 	status, headers, upgradedConn, implicitTLS, err := o.tryHTTPUpgrade(ctx, host, port, "TLS/1.3, TLS/1.2, TLS/1.1, TLS/1.0")
 	if implicitTLS {
-		o.Vulnerable = notVulnerable
+		o.Vulnerable = result.NotVulnerable
 		o.Protocol = protocolImplicitTLS
 		o.Signal = signalImplicitTLSOnly
 
@@ -301,7 +304,7 @@ func (o *Opossum) checkHTTPUpgrade(ctx context.Context, host, port string) error
 	}
 
 	if err != nil {
-		o.Vulnerable = testFailed
+		o.Vulnerable = result.Error
 
 		return err
 	}
@@ -316,7 +319,7 @@ func (o *Opossum) checkHTTPUpgrade(ctx context.Context, host, port string) error
 	// Retry once with single legacy TLS/1.0 token for older RFC 2817 servers.
 	status, headers, upgradedConn, implicitTLS, err = o.tryHTTPUpgrade(ctx, host, port, "TLS/1.0")
 	if implicitTLS {
-		o.Vulnerable = notVulnerable
+		o.Vulnerable = result.NotVulnerable
 		o.Protocol = protocolImplicitTLS
 		o.Signal = signalImplicitTLSOnly
 
@@ -324,7 +327,7 @@ func (o *Opossum) checkHTTPUpgrade(ctx context.Context, host, port string) error
 	}
 
 	if err != nil {
-		o.Vulnerable = testFailed
+		o.Vulnerable = result.Error
 
 		return err
 	}
@@ -336,7 +339,7 @@ func (o *Opossum) checkHTTPUpgrade(ctx context.Context, host, port string) error
 		_ = upgradedConn.Close()
 	}
 
-	o.Vulnerable = notVulnerable
+	o.Vulnerable = result.NotVulnerable
 
 	return nil
 }
@@ -345,12 +348,12 @@ func (o *Opossum) tryHTTPUpgrade(
 	ctx context.Context,
 	host, port, upgradeTokens string,
 ) (int, textproto.MIMEHeader, net.Conn, bool, error) {
-	conn, err := dialContextFunc(ctx, "tcp", net.JoinHostPort(host, port))
+	conn, err := o.dialFunc()(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return 0, nil, nil, false, err
 	}
 
-	if err = applyDeadline(conn, ctx, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
 		_ = conn.Close()
 
 		return 0, nil, nil, false, err
@@ -371,7 +374,7 @@ func (o *Opossum) tryHTTPUpgrade(
 		return 0, nil, nil, true, nil
 	}
 
-	if peekErr != nil && len(peek) == 0 && isClosedConnection(peekErr) {
+	if peekErr != nil && len(peek) == 0 && tlsutil.IsConnectionClosed(peekErr) {
 		_ = conn.Close()
 		if o.isImplicitTLSEndpoint(ctx, host, port) {
 			return 0, nil, nil, true, nil
@@ -383,7 +386,7 @@ func (o *Opossum) tryHTTPUpgrade(
 	statusCode, headers, err := readHTTPResponse(reader)
 	if err != nil {
 		_ = conn.Close()
-		if isClosedConnection(err) && o.isImplicitTLSEndpoint(ctx, host, port) {
+		if tlsutil.IsConnectionClosed(err) && o.isImplicitTLSEndpoint(ctx, host, port) {
 			return 0, nil, nil, true, nil
 		}
 
@@ -400,17 +403,17 @@ func (o *Opossum) verifyTLSUpgrade(ctx context.Context, host string, conn net.Co
 		//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS10,
-		ServerName:         serverNameFromHost(host),
+		ServerName:         tlsutil.ServerNameFromHost(host),
 	})
 
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		o.Vulnerable = notVulnerable
+		o.Vulnerable = result.NotVulnerable
 		o.Signal = signalNone
 
 		return nil
 	}
 
-	o.Vulnerable = vulnerable
+	o.Vulnerable = result.Vulnerable
 	o.Signal = signalHTTPTLSUpgrade
 
 	return nil
@@ -420,7 +423,7 @@ func (o *Opossum) isImplicitTLSEndpoint(ctx context.Context, host, port string) 
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	conn, err := dialContextFunc(probeCtx, "tcp", net.JoinHostPort(host, port))
+	conn, err := o.dialFunc()(probeCtx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return false
 	}
@@ -429,7 +432,7 @@ func (o *Opossum) isImplicitTLSEndpoint(ctx context.Context, host, port string) 
 		//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS10,
-		ServerName:         serverNameFromHost(host),
+		ServerName:         tlsutil.ServerNameFromHost(host),
 	})
 	defer tlsConn.Close()
 
@@ -503,28 +506,4 @@ type prefixedConn struct {
 
 func (c *prefixedConn) Read(p []byte) (int, error) {
 	return c.reader.Read(p)
-}
-
-func applyDeadline(conn net.Conn, ctx context.Context, fallback time.Duration) error {
-	deadline := time.Now().Add(fallback)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-
-	return conn.SetDeadline(deadline)
-}
-
-func isClosedConnection(err error) bool {
-	return errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.EPIPE)
-}
-
-func serverNameFromHost(host string) string {
-	if ip := net.ParseIP(host); ip != nil {
-		return ""
-	}
-
-	return host
 }

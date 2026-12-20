@@ -7,27 +7,28 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/internal/result"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
 func TestCheckVulnerableWhenSSL2Supported(t *testing.T) {
-	old := profileBuilderFunc
-	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
-		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{ftls.VersionSSL20},
-		}, nil
-	}
-	t.Cleanup(func() { profileBuilderFunc = old })
+	t.Parallel()
 
-	var check DROWN
+	check := DROWN{
+		ProfileBuilder: func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
+			return &tlsprofile.Profile{
+				SupportedVersions: []uint16{ftls.VersionSSL20},
+			}, nil
+		},
+	}
 
 	err := check.Check("example.com", "443")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if check.Vulnerable != vulnerable {
-		t.Fatalf("expected vulnerable=%s, got %s", vulnerable, check.Vulnerable)
+	if check.Vulnerable != result.Vulnerable {
+		t.Fatalf("expected vulnerable=%s, got %s", result.Vulnerable, check.Vulnerable)
 	}
 
 	if check.Signal != signalSSLv2Supported {
@@ -36,25 +37,25 @@ func TestCheckVulnerableWhenSSL2Supported(t *testing.T) {
 }
 
 func TestCheckNotVulnerableWhenOnlyExportCipherSupported(t *testing.T) {
-	old := profileBuilderFunc
-	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
-		return &tlsprofile.Profile{
-			SupportedCipherSuites: map[uint16][]uint16{
-				ftls.VersionTLS10: {ftls.TLS_RSA_EXPORT_WITH_RC4_40_MD5},
-			},
-		}, nil
-	}
-	t.Cleanup(func() { profileBuilderFunc = old })
+	t.Parallel()
 
-	var check DROWN
+	check := DROWN{
+		ProfileBuilder: func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
+			return &tlsprofile.Profile{
+				SupportedCipherSuites: map[uint16][]uint16{
+					ftls.VersionTLS10: {ftls.TLS_RSA_EXPORT_WITH_RC4_40_MD5},
+				},
+			}, nil
+		},
+	}
 
 	err := check.Check("example.com", "443")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if check.Vulnerable != notVulnerable {
-		t.Fatalf("expected vulnerable=%s, got %s", notVulnerable, check.Vulnerable)
+	if check.Vulnerable != result.NotVulnerable {
+		t.Fatalf("expected vulnerable=%s, got %s", result.NotVulnerable, check.Vulnerable)
 	}
 
 	if check.Signal != signalExportCipherRisk {
@@ -63,23 +64,23 @@ func TestCheckNotVulnerableWhenOnlyExportCipherSupported(t *testing.T) {
 }
 
 func TestCheckNotVulnerableWhenNoSignals(t *testing.T) {
-	old := profileBuilderFunc
-	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
-		return &tlsprofile.Profile{
-			SupportedVersions: []uint16{ftls.VersionTLS13},
-		}, nil
-	}
-	t.Cleanup(func() { profileBuilderFunc = old })
+	t.Parallel()
 
-	var check DROWN
+	check := DROWN{
+		ProfileBuilder: func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
+			return &tlsprofile.Profile{
+				SupportedVersions: []uint16{ftls.VersionTLS13},
+			}, nil
+		},
+	}
 
 	err := check.Check("example.com", "443")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if check.Vulnerable != notVulnerable {
-		t.Fatalf("expected vulnerable=%s, got %s", notVulnerable, check.Vulnerable)
+	if check.Vulnerable != result.NotVulnerable {
+		t.Fatalf("expected vulnerable=%s, got %s", result.NotVulnerable, check.Vulnerable)
 	}
 
 	if check.Signal != signalNone {
@@ -88,21 +89,21 @@ func TestCheckNotVulnerableWhenNoSignals(t *testing.T) {
 }
 
 func TestCheckPropagatesProfilerError(t *testing.T) {
-	old := profileBuilderFunc
-	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
-		return nil, errors.New("profile error")
-	}
-	t.Cleanup(func() { profileBuilderFunc = old })
+	t.Parallel()
 
-	var check DROWN
+	check := DROWN{
+		ProfileBuilder: func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
+			return nil, errors.New("profile error")
+		},
+	}
 
 	err := check.Check("example.com", "443")
 	if err == nil {
 		t.Fatal("expected profiler error")
 	}
 
-	if check.Vulnerable != testFailed {
-		t.Fatalf("expected vulnerable=%s, got %s", testFailed, check.Vulnerable)
+	if check.Vulnerable != result.Error {
+		t.Fatalf("expected vulnerable=%s, got %s", result.Error, check.Vulnerable)
 	}
 
 	if check.Signal != signalNone {

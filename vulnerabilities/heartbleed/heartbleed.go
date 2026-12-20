@@ -10,64 +10,64 @@ import (
 	"time"
 
 	"github.com/jsandas/starttls-go/starttls"
+
+	"github.com/jsandas/tls-vuln-checker/internal/result"
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 )
 
-// startTLSFunc is a package-level variable so it can be replaced in tests.
-var startTLSFunc = starttls.StartTLS
+const (
+	defaultCheckTimeout = 3 * time.Second
+	defaultWriteTimeout = 2 * time.Second
+)
 
-// write data to network conn.
-func write(conn net.Conn, data []byte, timeout time.Duration) error {
-	err := conn.SetWriteDeadline(time.Now().Add(timeout * time.Second))
-	if err != nil {
+// write sends data to conn with a write deadline bounded by ctx and timeout.
+func write(ctx context.Context, conn net.Conn, data []byte, timeout time.Duration) error {
+	if err := tlsutil.ApplyWriteDeadline(conn, ctx, timeout); err != nil {
 		return err
 	}
 
-	_, err = conn.Write(data)
+	_, err := conn.Write(data)
 
 	return err
 }
 
-// // read data from network conn.
-// func read(conn net.Conn, timeout time.Duration) ([]byte, error) {
-// 	var bytes []byte
-// 	conn.SetReadDeadline(time.Now().Add(timeout * time.Second))
-// 	buff := bufio.NewReader(conn)
-// 	for {
-// 		b, err := buff.ReadByte()
-// 		bytes = append(bytes, b)
-// 		if err != nil {
-// 			return bytes, err
-// 		}
-// 		if buff.Buffered() == 0 {
-// 			break
-// 		}
-// 	}
-// 	return bytes, nil
-// }
-
-const (
-	notApplicable = "n/a"
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-)
-
+// Heartbleed checks for the OpenSSL Heartbleed vulnerability (CVE-2014-0160).
 type Heartbleed struct {
-	Vulnerable       string `json:"vulnerable"`
-	ExtensionEnabled bool   `json:"extension"`
+	Vulnerable       string                                                               `json:"vulnerable"`
+	ExtensionEnabled bool                                                                 `json:"extension"`
+	DialContext      func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
+	StartTLS         func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
 }
 
-// Heartbleed test.
+func (h *Heartbleed) dialFunc() func(context.Context, string, string) (net.Conn, error) {
+	if h != nil && h.DialContext != nil {
+		return h.DialContext
+	}
+
+	return (&net.Dialer{}).DialContext
+}
+
+func (h *Heartbleed) startTLSFunc() func(context.Context, net.Conn, string) error {
+	if h != nil && h.StartTLS != nil {
+		return h.StartTLS
+	}
+
+	return starttls.StartTLS
+}
+
+// Check tests for Heartbleed using a default timeout.
 func (h *Heartbleed) Check(host string, port string, tlsVers int) error {
-	// Create a context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
 	defer cancel()
 
-	dialer := &net.Dialer{}
+	return h.CheckContext(ctx, host, port, tlsVers)
+}
 
-	conn, err := dialer.DialContext(ctx, "tcp", host+":"+port)
+// CheckContext tests for Heartbleed using ctx for cancellation and deadlines.
+func (h *Heartbleed) CheckContext(ctx context.Context, host string, port string, tlsVers int) error {
+	conn, err := h.dialFunc()(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
-		h.Vulnerable = testFailed
+		h.Vulnerable = result.Error
 
 		return err
 	}
@@ -81,9 +81,15 @@ func (h *Heartbleed) Check(host string, port string, tlsVers int) error {
 		tlsVers = tls.VersionTLS12
 	}
 
-	err = startTLSFunc(ctx, conn, port)
+	if err = tlsutil.ApplyContextDeadline(conn, ctx); err != nil {
+		h.Vulnerable = result.Error
+
+		return err
+	}
+
+	err = h.startTLSFunc()(ctx, conn, port)
 	if err != nil {
-		h.Vulnerable = testFailed
+		h.Vulnerable = result.Error
 
 		return err
 	}
@@ -91,9 +97,9 @@ func (h *Heartbleed) Check(host string, port string, tlsVers int) error {
 	// Send clientHello
 	clientHello := makeClientHello(host, tlsVers)
 
-	err = write(conn, clientHello, 2)
+	err = write(ctx, conn, clientHello, defaultWriteTimeout)
 	if err != nil {
-		h.Vulnerable = testFailed
+		h.Vulnerable = result.Error
 
 		return err
 	}
@@ -102,12 +108,8 @@ func (h *Heartbleed) Check(host string, port string, tlsVers int) error {
 
 	hBEnabled, err := checkExtension(connbuf)
 	if err != nil {
-		switch err.Error() {
-		// some applications reset the tcp connection
-		// when probing for heartbleed
-		case "EOF":
-		default:
-			h.Vulnerable = testFailed
+		if !tlsutil.IsConnectionClosed(err) {
+			h.Vulnerable = result.Error
 
 			return err
 		}
@@ -118,19 +120,19 @@ func (h *Heartbleed) Check(host string, port string, tlsVers int) error {
 
 		payload := makePayload(tlsVers)
 
-		err = write(conn, payload, 2)
+		err = write(ctx, conn, payload, defaultWriteTimeout)
 		if err != nil {
-			h.Vulnerable = testFailed
+			h.Vulnerable = result.Error
 
 			return err
 		}
 
-		h.Vulnerable = heartbeatListen(connbuf)
+		h.Vulnerable = heartbeatListen(ctx, conn, connbuf)
 
 		return nil
 	}
 
-	h.Vulnerable = notApplicable
+	h.Vulnerable = result.NotApplicable
 
 	return nil
 }
@@ -168,7 +170,9 @@ func checkExtension(buff *bufio.Reader) (bool, error) {
 
 // Reads from buffer and checks the size of the response
 // to determine if heartbleed was exploited.
-func heartbeatListen(buff *bufio.Reader) string {
+func heartbeatListen(ctx context.Context, conn net.Conn, buff *bufio.Reader) string {
+	_ = tlsutil.ApplyReadDeadline(conn, ctx, time.Second)
+
 	// Create a channel to signal when to stop reading
 	done := make(chan struct{})
 	defer close(done)
@@ -190,6 +194,8 @@ func heartbeatListen(buff *bufio.Reader) string {
 		for {
 			select {
 			case <-done:
+				return
+			case <-ctx.Done():
 				return
 			case <-timeout:
 				if len(data) == 0 {
@@ -223,8 +229,8 @@ func heartbeatListen(buff *bufio.Reader) string {
 	data := <-dataChan
 
 	if len(data) >= 1600 {
-		return vulnerable
+		return result.Vulnerable
 	}
 
-	return notVulnerable
+	return result.NotVulnerable
 }

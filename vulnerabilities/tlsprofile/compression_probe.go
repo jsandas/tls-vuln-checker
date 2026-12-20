@@ -16,7 +16,7 @@ var compressionProbeMethods = []uint8{
 	ftls.CompressionNone,
 }
 
-func probeCompressionSupport(
+func (p *Profiler) probeCompressionSupport(
 	ctx context.Context,
 	timeout time.Duration,
 	host, port string,
@@ -27,7 +27,7 @@ func probeCompressionSupport(
 	}
 
 	suites := compressionProbeCipherSuites(version)
-	result, err := performRawTLSHandshakeFunc(ctx, timeout, host, port, version, suites, compressionProbeMethods)
+	result, err := p.rawTLSHandshakeFunc()(ctx, timeout, host, port, version, suites, compressionProbeMethods)
 	if err != nil {
 		return false, err
 	}
