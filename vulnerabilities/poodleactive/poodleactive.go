@@ -29,7 +29,7 @@ const (
 	// ResultError indicates the check could not complete due to an error.
 	ResultError = "error"
 
-	defaultProfileTimeout = 5 * time.Second
+	defaultProfileTimeout = 15 * time.Second
 	defaultProbeTimeout   = 5 * time.Second
 	defaultCheckTimeout   = 15 * time.Second
 	defaultReadTimeout    = 1 * time.Second

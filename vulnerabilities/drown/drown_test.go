@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -34,7 +35,7 @@ func TestCheckVulnerableWhenSSL2Supported(t *testing.T) {
 	}
 }
 
-func TestCheckVulnerableWhenExportCipherSupported(t *testing.T) {
+func TestCheckNotVulnerableWhenOnlyExportCipherSupported(t *testing.T) {
 	old := profileBuilderFunc
 	profileBuilderFunc = func(_ context.Context, _, _ string) (*tlsprofile.Profile, error) {
 		return &tlsprofile.Profile{
@@ -52,8 +53,8 @@ func TestCheckVulnerableWhenExportCipherSupported(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if check.Vulnerable != vulnerable {
-		t.Fatalf("expected vulnerable=%s, got %s", vulnerable, check.Vulnerable)
+	if check.Vulnerable != notVulnerable {
+		t.Fatalf("expected vulnerable=%s, got %s", notVulnerable, check.Vulnerable)
 	}
 
 	if check.Signal != signalExportCipherRisk {

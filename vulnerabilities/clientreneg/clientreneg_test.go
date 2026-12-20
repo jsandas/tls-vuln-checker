@@ -1,476 +1,266 @@
 package clientreneg
 
 import (
+	"bytes"
 	"context"
-	"encoding/binary"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/jsandas/tls-simulator/ftls"
 )
-
-type timeoutErr struct{}
-
-func (timeoutErr) Error() string   { return "i/o timeout" }
-func (timeoutErr) Timeout() bool   { return true }
-func (timeoutErr) Temporary() bool { return false }
-
-type nonTimeoutNetErr struct{}
-
-func (nonTimeoutNetErr) Error() string   { return "non-timeout network error" }
-func (nonTimeoutNetErr) Timeout() bool   { return false }
-func (nonTimeoutNetErr) Temporary() bool { return false }
 
 type dummyAddr string
 
-func (d dummyAddr) Network() string { return "pipe" }
+func (d dummyAddr) Network() string { return "tcp" }
 func (d dummyAddr) String() string  { return string(d) }
 
-type readStep struct {
-	data []byte
-	err  error
-}
-
 type stubConn struct {
-	reads            []readStep
-	readIdx          int
-	writeCalls       int
-	failWriteOnCall  int
-	writeErr         error
-	setWriteDeadline error
-	setReadDeadline  error
+	data []byte
+	pos  int
 }
 
 func (c *stubConn) Read(p []byte) (int, error) {
-	if c.readIdx >= len(c.reads) {
+	if c.pos >= len(c.data) {
 		return 0, io.EOF
 	}
 
-	step := c.reads[c.readIdx]
-	c.readIdx++
+	n := copy(p, c.data[c.pos:])
+	c.pos += n
 
-	n := copy(p, step.data)
-
-	return n, step.err
+	return n, nil
 }
 
-func (c *stubConn) Write(p []byte) (int, error) {
-	c.writeCalls++
-	if c.failWriteOnCall > 0 && c.writeCalls == c.failWriteOnCall {
-		return 0, c.writeErr
-	}
-
-	return len(p), nil
-}
-
+func (c *stubConn) Write(p []byte) (int, error)      { return len(p), nil }
 func (c *stubConn) Close() error                     { return nil }
 func (c *stubConn) LocalAddr() net.Addr              { return dummyAddr("local") }
 func (c *stubConn) RemoteAddr() net.Addr             { return dummyAddr("remote") }
 func (c *stubConn) SetDeadline(time.Time) error      { return nil }
-func (c *stubConn) SetReadDeadline(time.Time) error  { return c.setReadDeadline }
-func (c *stubConn) SetWriteDeadline(time.Time) error { return c.setWriteDeadline }
+func (c *stubConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *stubConn) SetWriteDeadline(time.Time) error { return nil }
 
-func stubNoopStartTLS(t *testing.T) {
+func TestCheckModes(t *testing.T) {
+	old := probeFunc
+	t.Cleanup(func() { probeFunc = old })
+
+	t.Run("secure client initiated", func(t *testing.T) {
+		probeFunc = func(context.Context, string, string) (probeOutcome, error) {
+			return probeOutcome{
+				accepted:          true,
+				secureReneg:       true,
+				renegotiationMode: modeSecureClientInitiated,
+			}, nil
+		}
+
+		var check ClientInitiatedRenegotiation
+		if err := check.Check("example.com", "443"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if check.Vulnerable != vulnerable || !check.SecureRenegotiation || check.RenegotiationMode != modeSecureClientInitiated {
+			t.Fatalf("unexpected result: %+v", check)
+		}
+	})
+
+	t.Run("insecure client initiated", func(t *testing.T) {
+		probeFunc = func(context.Context, string, string) (probeOutcome, error) {
+			return probeOutcome{
+				accepted:          true,
+				secureReneg:       false,
+				renegotiationMode: modeInsecureClientInitiated,
+			}, nil
+		}
+
+		var check ClientInitiatedRenegotiation
+		if err := check.Check("example.com", "443"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if check.Vulnerable != vulnerable || check.SecureRenegotiation || check.RenegotiationMode != modeInsecureClientInitiated {
+			t.Fatalf("unexpected result: %+v", check)
+		}
+	})
+
+	t.Run("rejected", func(t *testing.T) {
+		probeFunc = func(context.Context, string, string) (probeOutcome, error) {
+			return probeOutcome{accepted: false, secureReneg: true, renegotiationMode: modeNone}, nil
+		}
+
+		var check ClientInitiatedRenegotiation
+		if err := check.Check("example.com", "443"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if check.Vulnerable != notVulnerable || !check.SecureRenegotiation || check.RenegotiationMode != modeNone {
+			t.Fatalf("unexpected result: %+v", check)
+		}
+	})
+
+	t.Run("error", func(t *testing.T) {
+		probeFunc = func(context.Context, string, string) (probeOutcome, error) {
+			return probeOutcome{}, errors.New("dial failed")
+		}
+
+		var check ClientInitiatedRenegotiation
+		if err := check.Check("example.com", "443"); err == nil {
+			t.Fatal("expected error")
+		}
+		if check.Vulnerable != testFailed || check.RenegotiationMode != modeNone {
+			t.Fatalf("unexpected result: %+v", check)
+		}
+	})
+}
+
+func makeSymmetricSessions(t *testing.T, version, suite uint16) (*recordSession, *recordSession) {
 	t.Helper()
 
-	old := startTLSFunc
-	startTLSFunc = func(context.Context, net.Conn, string) error {
-		return nil
-	}
-	t.Cleanup(func() { startTLSFunc = old })
-}
+	master := bytes.Repeat([]byte{0x11}, 48)
+	cRand := bytes.Repeat([]byte{0x22}, 32)
+	sRand := bytes.Repeat([]byte{0x33}, 32)
 
-func TestCheckVulnerable(t *testing.T) {
-	old := probeFunc
-	probeFunc = func(context.Context, string, string) (bool, error) {
-		return true, nil
-	}
-	t.Cleanup(func() { probeFunc = old })
-
-	var check ClientInitiatedRenegotiation
-
-	err := check.Check("example.com", "443")
+	client, err := newRecordSession(version, suite, master, cRand, sRand)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("client session: %v", err)
 	}
 
-	if check.Vulnerable != vulnerable {
-		t.Fatalf("expected vulnerable=%s, got %s", vulnerable, check.Vulnerable)
-	}
-}
-
-func TestCheckNotVulnerable(t *testing.T) {
-	old := probeFunc
-	probeFunc = func(context.Context, string, string) (bool, error) {
-		return false, nil
-	}
-	t.Cleanup(func() { probeFunc = old })
-
-	var check ClientInitiatedRenegotiation
-
-	err := check.Check("example.com", "443")
+	server, err := newRecordSession(version, suite, master, cRand, sRand)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("server session: %v", err)
 	}
 
-	if check.Vulnerable != notVulnerable {
-		t.Fatalf("expected vulnerable=%s, got %s", notVulnerable, check.Vulnerable)
+	// Swap server write keys into client read keys on the mock server side.
+	server.clientKey, server.serverKey = server.serverKey, server.clientKey
+	server.clientIV, server.serverIV = server.serverIV, server.clientIV
+	server.clientMACKey, server.serverMACKey = server.serverMACKey, server.clientMACKey
+
+	return client, server
+}
+
+func TestRecordSessionRoundTripAllModes(t *testing.T) {
+	suites := []struct {
+		version uint16
+		suite   uint16
+	}{
+		{tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		{tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
+		{tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256},
+		{tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256},
+		{tls.VersionTLS10, tls.TLS_RSA_WITH_AES_128_CBC_SHA},
+		{tls.VersionTLS10, tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA},
+	}
+
+	for _, tc := range suites {
+		client, server := makeSymmetricSessions(t, tc.version, tc.suite)
+		msg := []byte{ftls.TypeFinished, 0x00, 0x00, 0x0c, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+
+		rec, err := client.encryptRecord(tlsRecordTypeHandshake, msg)
+		if err != nil {
+			t.Fatalf("encrypt (0x%04x/0x%04x): %v", tc.version, tc.suite, err)
+		}
+
+		// Verify the server-side decryption helper recovers the client Finished record.
+		plainServer, err := newRecordSession(tc.version, tc.suite, bytes.Repeat([]byte{0x11}, 48), bytes.Repeat([]byte{0x22}, 32), bytes.Repeat([]byte{0x33}, 32))
+		if err != nil {
+			t.Fatalf("plain server session (0x%04x/0x%04x): %v", tc.version, tc.suite, err)
+		}
+		pt, err := plainServer.decryptClientRecordAtSeq(0, tlsRecordTypeHandshake, rec[5:])
+		if err != nil {
+			t.Fatalf("decrypt client finished (0x%04x/0x%04x): %v", tc.version, tc.suite, err)
+		}
+		if !bytes.Equal(pt, msg) {
+			t.Fatalf("plaintext mismatch (0x%04x/0x%04x): got %x want %x", tc.version, tc.suite, pt, msg)
+		}
+		_ = server
 	}
 }
 
-func TestCheckPropagatesError(t *testing.T) {
-	old := probeFunc
-	probeFunc = func(context.Context, string, string) (bool, error) {
-		return false, errors.New("probe error")
-	}
-	t.Cleanup(func() { probeFunc = old })
+func TestReadRenegotiationReply(t *testing.T) {
+	t.Run("accepts encrypted ServerHello split across records", func(t *testing.T) {
+		client, server := makeSymmetricSessions(t, tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
 
-	var check ClientInitiatedRenegotiation
-
-	err := check.Check("example.com", "443")
-	if err == nil {
-		t.Fatal("expected probe error")
-	}
-
-	if check.Vulnerable != testFailed {
-		t.Fatalf("expected vulnerable=%s, got %s", testFailed, check.Vulnerable)
-	}
-}
-
-func TestProbeRenegotiation(t *testing.T) {
-	serverHello := []byte{0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00}
-	alert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}
-	changeCipherSpec := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
-
-	t.Run("vulnerable when second ServerHello received", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{reads: []readStep{{data: serverHello}, {data: serverHello}}}, nil
+		sh := &ftls.ServerHelloMsg{
+			Vers:              ftls.VersionTLS12,
+			Random:            make([]byte, 32),
+			CipherSuite:       ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			CompressionMethod: ftls.CompressionNone,
 		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
+		shBytes, err := sh.Marshal()
+		if err != nil {
+			t.Fatalf("marshal ServerHello: %v", err)
+		}
 
-		got, err := probeRenegotiation(context.Background(), "example.com", "443")
+		rec1, err := server.encryptRecord(tlsRecordTypeHandshake, shBytes[:12])
+		if err != nil {
+			t.Fatalf("encrypt rec1: %v", err)
+		}
+		rec2, err := server.encryptRecord(tlsRecordTypeHandshake, shBytes[12:])
+		if err != nil {
+			t.Fatalf("encrypt rec2: %v", err)
+		}
+
+		accepted, err := readRenegotiationReply(&stubConn{data: append(rec1, rec2...)}, client)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-
-		if !got {
-			t.Fatal("expected vulnerable=true")
+		if !accepted {
+			t.Fatal("expected renegotiation accepted=true")
 		}
 	})
 
-	t.Run("not vulnerable when first response lacks ServerHello", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{reads: []readStep{{data: alert}}}, nil
+	t.Run("rejects encrypted no_renegotiation alert", func(t *testing.T) {
+		client, server := makeSymmetricSessions(t, tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+		alert, err := server.encryptRecord(tlsRecordTypeAlert, []byte{1, 100})
+		if err != nil {
+			t.Fatalf("encrypt alert: %v", err)
 		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
 
-		got, err := probeRenegotiation(context.Background(), "example.com", "443")
+		accepted, err := readRenegotiationReply(&stubConn{data: alert}, client)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-
-		if got {
-			t.Fatal("expected vulnerable=false")
-		}
-	})
-
-	t.Run("not vulnerable when second write fails", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{
-				reads:           []readStep{{data: serverHello}},
-				failWriteOnCall: 2,
-				writeErr:        errors.New("write failed"),
-			}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		got, err := probeRenegotiation(context.Background(), "example.com", "443")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if got {
-			t.Fatal("expected vulnerable=false")
-		}
-	})
-
-	t.Run("not vulnerable when second read fails", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{
-				reads: []readStep{
-					{data: serverHello},
-					{err: timeoutErr{}},
-				},
-			}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		got, err := probeRenegotiation(context.Background(), "example.com", "443")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if got {
-			t.Fatal("expected vulnerable=false")
-		}
-	})
-
-	t.Run("not vulnerable when second response contains alert", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{reads: []readStep{{data: serverHello}, {data: alert}}}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		got, err := probeRenegotiation(context.Background(), "example.com", "443")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if got {
-			t.Fatal("expected vulnerable=false")
-		}
-	})
-
-	t.Run("not vulnerable when second response has neither alert nor ServerHello", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{reads: []readStep{{data: serverHello}, {data: changeCipherSpec}}}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		got, err := probeRenegotiation(context.Background(), "example.com", "443")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if got {
-			t.Fatal("expected vulnerable=false")
-		}
-	})
-
-	t.Run("error when dial fails", func(t *testing.T) {
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return nil, errors.New("dial failed")
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		if _, err := probeRenegotiation(context.Background(), "example.com", "443"); err == nil {
-			t.Fatal("expected dial error")
-		}
-	})
-
-	t.Run("error when starttls fails", func(t *testing.T) {
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		oldStartTLS := startTLSFunc
-		startTLSFunc = func(context.Context, net.Conn, string) error {
-			return errors.New("starttls failed")
-		}
-		t.Cleanup(func() { startTLSFunc = oldStartTLS })
-
-		if _, err := probeRenegotiation(context.Background(), "example.com", "443"); err == nil {
-			t.Fatal("expected starttls error")
-		}
-	})
-
-	t.Run("error when SetWriteDeadline fails", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{setWriteDeadline: errors.New("deadline failed")}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		if _, err := probeRenegotiation(context.Background(), "example.com", "443"); err == nil {
-			t.Fatal("expected set write deadline error")
-		}
-	})
-
-	t.Run("error when first write fails", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{failWriteOnCall: 1, writeErr: errors.New("first write failed")}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		if _, err := probeRenegotiation(context.Background(), "example.com", "443"); err == nil {
-			t.Fatal("expected first write error")
-		}
-	})
-
-	t.Run("error when first read fails", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{reads: []readStep{{err: io.EOF}}}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		if _, err := probeRenegotiation(context.Background(), "example.com", "443"); err == nil {
-			t.Fatal("expected first read error")
+		if accepted {
+			t.Fatal("expected renegotiation accepted=false on alert")
 		}
 	})
 }
 
-func TestBuildClientHello(t *testing.T) {
-	for _, host := range []string{"example.com", "127.0.0.1"} {
-		rec, err := buildClientHello(host)
-		if err != nil {
-			t.Fatalf("unexpected error for %s: %v", host, err)
-		}
-
-		if len(rec) < 6 {
-			t.Fatalf("expected record length >= 6, got %d", len(rec))
-		}
-
-		if rec[0] != 0x16 || rec[1] != 0x03 || rec[2] != 0x03 {
-			t.Fatalf("unexpected record header: %x", rec[:3])
-		}
-
-		declared := int(binary.BigEndian.Uint16(rec[3:5]))
-		if declared != len(rec)-5 {
-			t.Fatalf("declared length %d != actual payload length %d", declared, len(rec)-5)
-		}
+func TestRenegTapConnCapturesExtensionAndFinished(t *testing.T) {
+	sh := &ftls.ServerHelloMsg{
+		Vers:                         ftls.VersionTLS12,
+		Random:                       bytes.Repeat([]byte{0xaa}, 32),
+		CipherSuite:                  ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		CompressionMethod:            ftls.CompressionNone,
+		SecureRenegotiationSupported: true,
 	}
-}
-
-func TestReadResponse(t *testing.T) {
-	t.Run("set read deadline error", func(t *testing.T) {
-		conn := &stubConn{setReadDeadline: errors.New("deadline error")}
-		if _, err := readResponse(conn); err == nil {
-			t.Fatal("expected deadline error")
-		}
-	})
-
-	t.Run("timeout error", func(t *testing.T) {
-		conn := &stubConn{reads: []readStep{{err: timeoutErr{}}}}
-		_, err := readResponse(conn)
-		if err == nil || !strings.Contains(err.Error(), "timeout") {
-			t.Fatalf("expected timeout error, got %v", err)
-		}
-	})
-
-	t.Run("eof error", func(t *testing.T) {
-		conn := &stubConn{reads: []readStep{{err: io.EOF}}}
-		_, err := readResponse(conn)
-		if !errors.Is(err, io.EOF) {
-			t.Fatalf("expected io.EOF, got %v", err)
-		}
-	})
-
-	t.Run("success", func(t *testing.T) {
-		want := []byte{0x16, 0x03, 0x03, 0x00, 0x01, 0x02}
-		conn := &stubConn{reads: []readStep{{data: want}}}
-		got, err := readResponse(conn)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if string(got) != string(want) {
-			t.Fatalf("expected %x, got %x", want, got)
-		}
-	})
-}
-
-func TestContainsFunctions(t *testing.T) {
-	serverHello := []byte{0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00}
-	alert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}
-	ccs := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
-	truncated := []byte{0x16, 0x03, 0x03, 0x00, 0x10, 0x02}
-
-	if !containsServerHello(serverHello) {
-		t.Fatal("expected serverhello detection")
+	shBytes, err := sh.Marshal()
+	if err != nil {
+		t.Fatalf("marshal ServerHello: %v", err)
 	}
 
-	if !containsServerHello(append(append([]byte(nil), ccs...), serverHello...)) {
-		t.Fatal("expected serverhello detection in second record")
+	rec := make([]byte, 5+len(shBytes))
+	rec[0] = tlsRecordTypeHandshake
+	rec[1], rec[2] = 0x03, 0x03
+	rec[3], rec[4] = byte(len(shBytes)>>8), byte(len(shBytes))
+	copy(rec[5:], shBytes)
+
+	tap := &renegTapConn{Conn: &stubConn{data: rec}}
+	buf := make([]byte, 256)
+	_, err = tap.Read(buf)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
 	}
 
-	if containsServerHello(nil) {
-		t.Fatal("expected false for empty input")
+	if !tap.gotServerHello || !tap.serverSecureRenegotiation {
+		t.Fatal("expected secure renegotiation extension to be captured")
 	}
 
-	if containsServerHello(truncated) {
-		t.Fatal("expected false for truncated record")
+	ccs := []byte{tlsRecordTypeChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01}
+	fin := []byte{tlsRecordTypeHandshake, 0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef}
+	if _, err = tap.Write(append(ccs, fin...)); err != nil {
+		t.Fatalf("write failed: %v", err)
 	}
 
-	if containsServerHello(alert) {
-		t.Fatal("expected false for alert record")
-	}
-
-	if !containsAlert(alert) {
-		t.Fatal("expected alert detection")
-	}
-
-	if !containsAlert(append(append([]byte(nil), ccs...), alert...)) {
-		t.Fatal("expected alert detection in second record")
-	}
-
-	if containsAlert(nil) {
-		t.Fatal("expected false for empty input")
-	}
-
-	if containsAlert(truncated) {
-		t.Fatal("expected false for truncated record")
-	}
-
-	if containsAlert(serverHello) {
-		t.Fatal("expected false for serverhello record")
-	}
-}
-
-func TestIsTimeout(t *testing.T) {
-	if !isTimeout(timeoutErr{}) {
-		t.Fatal("expected timeoutErr to return true")
-	}
-
-	if isTimeout(nonTimeoutNetErr{}) {
-		t.Fatal("expected nonTimeoutNetErr to return false")
-	}
-
-	if isTimeout(errors.New("plain error")) {
-		t.Fatal("expected plain error to return false")
-	}
-}
-
-func TestServerNameFromHost(t *testing.T) {
-	if got := serverNameFromHost("127.0.0.1"); got != "" {
-		t.Fatalf("expected empty server name for IPv4, got %q", got)
-	}
-
-	if got := serverNameFromHost("::1"); got != "" {
-		t.Fatalf("expected empty server name for IPv6, got %q", got)
-	}
-
-	if got := serverNameFromHost("example.com"); got != "example.com" {
-		t.Fatalf("expected example.com, got %q", got)
+	if !bytes.Equal(tap.clientFinishedBody, []byte{0xde, 0xad, 0xbe, 0xef}) {
+		t.Fatalf("unexpected captured finished body: %x", tap.clientFinishedBody)
 	}
 }

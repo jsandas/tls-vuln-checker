@@ -12,6 +12,8 @@ const (
 	notVulnerable = "no"
 	vulnerable    = "yes"
 	testFailed    = "error"
+
+	defaultCheckTimeout = 15 * time.Second
 )
 
 // profileBuilderFunc is package-level for deterministic tests.
@@ -24,7 +26,7 @@ type POODLESSL struct {
 
 // Check reports vulnerable when SSLv3 and a CBC suite are both supported.
 func (p *POODLESSL) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
 	defer cancel()
 
 	return p.CheckContext(ctx, host, port)

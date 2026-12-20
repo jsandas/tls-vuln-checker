@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 

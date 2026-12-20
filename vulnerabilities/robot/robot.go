@@ -4,13 +4,15 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"net"
+	"syscall"
 	"time"
 
 	"github.com/jsandas/starttls-go/starttls"
@@ -24,49 +26,131 @@ const (
 )
 
 const (
-	recordTypeAlert     = 0x15
-	recordTypeHandshake = 0x16
+	recordTypeChangeCipherSpec uint8 = 0x14
+	recordTypeAlert            uint8 = 0x15
+	recordTypeHandshake        uint8 = 0x16
 )
 
 const (
-	handshakeTypeCertificate    = 0x0B
-	handshakeTypeClientKeyExchg = 0x10
-	handshakeTypeServerDone     = 0x0E
+	handshakeTypeServerHello    uint8 = 0x02
+	handshakeTypeCertificate    uint8 = 0x0B
+	handshakeTypeServerDone     uint8 = 0x0E
+	handshakeTypeClientKeyExchg uint8 = 0x10
 )
 
-const probeTimeout = 5 * time.Second
+const (
+	defaultCheckTimeout = 20 * time.Second
+	defaultReadTimeout  = 1500 * time.Millisecond
+)
 
-// dialContextFunc, startTLSFunc, and probeSignatureFunc are package-level for deterministic tests.
+var errRSANotSupported = errors.New("static RSA key exchange not supported")
+
+type probeVector int
+
+const (
+	vectorValid probeVector = iota
+	vectorWrongVersion
+	vectorMissingZero
+	vectorWrongPMSLen
+	vectorZeroInPrefix
+	vectorBadBlockType
+)
+
+var allMalformedVectors = []probeVector{
+	vectorWrongVersion,
+	vectorMissingZero,
+	vectorWrongPMSLen,
+	vectorZeroInPrefix,
+	vectorBadBlockType,
+}
+
+var staticRSACipherSuites = []uint16{
+	ftls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+	ftls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+	ftls.TLS_RSA_WITH_AES_128_CBC_SHA256,
+	ftls.TLS_RSA_WITH_AES_256_CBC_SHA256,
+	ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
+	ftls.TLS_RSA_WITH_AES_256_CBC_SHA,
+	ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+}
+
+// dialContextFunc, startTLSFunc, and probeVectorFunc are package-level for deterministic tests.
 var dialContextFunc = (&net.Dialer{}).DialContext
 var startTLSFunc = starttls.StartTLS
-var probeSignatureFunc = probeSignature
+var probeVectorFunc = probeVectorSignature
 
-// ROBOT checks for Bleichenbacher oracle-style response differences.
+// ROBOT checks for Bleichenbacher RSA PKCS#1 v1.5 oracle differences (CVE-2017-13099).
 type ROBOT struct {
 	Vulnerable string `json:"vulnerable"`
 }
 
-// Check reports vulnerable when valid vs invalid RSA-encrypted pre-master
-// probes produce different immediate server behaviors.
+// Check executes the ROBOT probe set and compares server responses across
+// valid and malformed PKCS#1 v1.5 RSA ClientKeyExchange vectors.
 func (r *ROBOT) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
 	defer cancel()
 
-	validSig, err := probeSignatureFunc(ctx, host, port, true)
+	return r.CheckContext(ctx, host, port)
+}
+
+// CheckContext executes the ROBOT check using ctx for cancellation and deadlines.
+func (r *ROBOT) CheckContext(ctx context.Context, host, port string) error {
+	validSig, err := probeVectorFunc(ctx, host, port, vectorValid)
+	if err != nil {
+		if errors.Is(err, errRSANotSupported) {
+			r.Vulnerable = notVulnerable
+
+			return nil
+		}
+
+		r.Vulnerable = testFailed
+
+		return err
+	}
+
+	sigs := make(map[probeVector]string, len(allMalformedVectors)+1)
+	sigs[vectorValid] = validSig
+
+	for _, vec := range allMalformedVectors {
+		sig, probeErr := probeVectorFunc(ctx, host, port, vec)
+		if probeErr != nil {
+			if errors.Is(probeErr, errRSANotSupported) {
+				r.Vulnerable = notVulnerable
+
+				return nil
+			}
+
+			r.Vulnerable = testFailed
+
+			return probeErr
+		}
+
+		sigs[vec] = sig
+	}
+
+	vecA, vecB, differs := findDifferingPair(sigs)
+	if !differs {
+		r.Vulnerable = notVulnerable
+
+		return nil
+	}
+
+	// Confirm the observed difference once to guard against transient network noise.
+	confirmA, err := probeVectorFunc(ctx, host, port, vecA)
 	if err != nil {
 		r.Vulnerable = testFailed
 
 		return err
 	}
 
-	invalidSig, err := probeSignatureFunc(ctx, host, port, false)
+	confirmB, err := probeVectorFunc(ctx, host, port, vecB)
 	if err != nil {
 		r.Vulnerable = testFailed
 
 		return err
 	}
 
-	if validSig != invalidSig {
+	if confirmA != confirmB {
 		r.Vulnerable = vulnerable
 	} else {
 		r.Vulnerable = notVulnerable
@@ -75,89 +159,122 @@ func (r *ROBOT) Check(host, port string) error {
 	return nil
 }
 
-func probeSignature(ctx context.Context, host, port string, valid bool) (string, error) {
-	conn, certMsg, err := openAndReadServerHandshake(ctx, host, port)
+func findDifferingPair(sigs map[probeVector]string) (probeVector, probeVector, bool) {
+	baseSig := sigs[vectorValid]
+	for _, vec := range allMalformedVectors {
+		if sigs[vec] != baseSig {
+			return vectorValid, vec, true
+		}
+	}
+
+	for i := 0; i < len(allMalformedVectors); i++ {
+		for j := i + 1; j < len(allMalformedVectors); j++ {
+			a, b := allMalformedVectors[i], allMalformedVectors[j]
+			if sigs[a] != sigs[b] {
+				return a, b, true
+			}
+		}
+	}
+
+	return vectorValid, vectorValid, false
+}
+
+type serverHandshakeInfo struct {
+	version     uint16
+	cipherSuite uint16
+	certMsg     []byte
+}
+
+func probeVectorSignature(ctx context.Context, host, port string, vector probeVector) (string, error) {
+	conn, info, err := openAndReadServerHandshake(ctx, host, port)
 	if err != nil {
 		return "", err
 	}
-
 	defer conn.Close()
 
-	pub, err := extractRSAPublicKey(certMsg)
+	pub, err := extractRSAPublicKey(info.certMsg)
 	if err != nil {
 		return "", err
 	}
 
-	clientKeyExchange, err := buildClientKeyExchange(pub, valid)
+	flight, err := buildKeyExchangeFlight(pub, info.version, info.cipherSuite, vector)
 	if err != nil {
 		return "", err
 	}
 
-	err = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	if err != nil {
+	if err = applyContextDeadline(conn, ctx, 2*time.Second); err != nil {
 		return "", err
 	}
 
-	_, err = conn.Write(clientKeyExchange)
-	if err != nil {
+	if _, err = conn.Write(flight); err != nil {
+		if isClosedConnection(err) {
+			return "closed", nil
+		}
+
 		return "", err
 	}
 
-	err = conn.SetReadDeadline(time.Now().Add(1200 * time.Millisecond))
-	if err != nil {
+	if err = applyContextDeadline(conn, ctx, defaultReadTimeout); err != nil {
 		return "", err
 	}
 
 	return readBehaviorSignature(conn)
 }
 
-func openAndReadServerHandshake(ctx context.Context, host, port string) (net.Conn, []byte, error) {
+func openAndReadServerHandshake(ctx context.Context, host, port string) (net.Conn, *serverHandshakeInfo, error) {
 	target := net.JoinHostPort(host, port)
-
 	conn, err := dialContextFunc(ctx, "tcp", target)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	err = startTLSFunc(ctx, conn, port)
+	if err = startTLSFunc(ctx, conn, port); err != nil {
+		_ = conn.Close()
+
+		return nil, nil, err
+	}
+
+	clientHello, err := buildClientHello(host)
 	if err != nil {
 		_ = conn.Close()
 
 		return nil, nil, err
 	}
 
-	clientHello := buildClientHello(host)
-	err = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	if err = applyContextDeadline(conn, ctx, 2*time.Second); err != nil {
+		_ = conn.Close()
+
+		return nil, nil, err
+	}
+
+	if _, err = conn.Write(clientHello); err != nil {
+		_ = conn.Close()
+
+		return nil, nil, err
+	}
+
+	info, err := waitForServerHandshake(ctx, conn)
 	if err != nil {
 		_ = conn.Close()
 
 		return nil, nil, err
 	}
 
-	_, err = conn.Write(clientHello)
-	if err != nil {
-		_ = conn.Close()
-
-		return nil, nil, err
-	}
-
-	certMsg, err := waitForCertificateAndServerDone(conn)
-	if err != nil {
-		_ = conn.Close()
-
-		return nil, nil, err
-	}
-
-	return conn, certMsg, nil
+	return conn, info, nil
 }
 
-func waitForCertificateAndServerDone(conn net.Conn) ([]byte, error) {
-	var certMsg []byte
-	serverDone := false
+func waitForServerHandshake(ctx context.Context, conn net.Conn) (*serverHandshakeInfo, error) {
+	info := &serverHandshakeInfo{
+		version: ftls.VersionTLS12,
+	}
+
+	var (
+		handshakeBuf []byte
+		serverDone   bool
+	)
 
 	for !serverDone {
-		err := conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		if err != nil {
+		if err := applyContextDeadline(conn, ctx, 2*time.Second); err != nil {
 			return nil, err
 		}
 
@@ -167,37 +284,44 @@ func waitForCertificateAndServerDone(conn net.Conn) ([]byte, error) {
 		}
 
 		if recordType == recordTypeAlert {
-			return nil, errors.New("received alert before server hello done")
+			return nil, errRSANotSupported
 		}
 
 		if recordType != recordTypeHandshake {
 			continue
 		}
 
-		for i := 0; i+4 <= len(body); {
-			msgType := body[i]
-			msgLen := int(body[i+1])<<16 | int(body[i+2])<<8 | int(body[i+3])
-			if i+4+msgLen > len(body) {
+		handshakeBuf = append(handshakeBuf, body...)
+		for len(handshakeBuf) >= 4 {
+			msgType := handshakeBuf[0]
+			msgLen := int(handshakeBuf[1])<<16 | int(handshakeBuf[2])<<8 | int(handshakeBuf[3])
+			if 4+msgLen > len(handshakeBuf) {
 				break
 			}
 
-			msg := body[i : i+4+msgLen]
+			msg := handshakeBuf[:4+msgLen]
+			handshakeBuf = handshakeBuf[4+msgLen:]
+
 			switch msgType {
+			case handshakeTypeServerHello:
+				sh := &ftls.ServerHelloMsg{}
+				if sh.Unmarshal(msg) {
+					info.version = sh.Vers
+					info.cipherSuite = sh.CipherSuite
+				}
 			case handshakeTypeCertificate:
-				certMsg = append([]byte(nil), msg...)
+				info.certMsg = append([]byte(nil), msg...)
 			case handshakeTypeServerDone:
 				serverDone = true
 			}
-
-			i += 4 + msgLen
 		}
 	}
 
-	if len(certMsg) == 0 {
-		return nil, errors.New("certificate message not received")
+	if len(info.certMsg) == 0 {
+		return nil, errRSANotSupported
 	}
 
-	return certMsg, nil
+	return info, nil
 }
 
 func extractRSAPublicKey(certMsg []byte) (*rsa.PublicKey, error) {
@@ -233,40 +357,89 @@ func extractRSAPublicKey(certMsg []byte) (*rsa.PublicKey, error) {
 
 	pub, ok := cert.PublicKey.(*rsa.PublicKey)
 	if !ok {
-		return nil, errors.New("server certificate key is not RSA")
+		return nil, errRSANotSupported
 	}
 
 	return pub, nil
 }
 
-func buildClientKeyExchange(pub *rsa.PublicKey, valid bool) ([]byte, error) {
-	var encrypted []byte
+func buildKeyExchangeFlight(pub *rsa.PublicKey, version, cipherSuite uint16, vector probeVector) ([]byte, error) {
+	cke, err := buildClientKeyExchange(pub, version, vector)
+	if err != nil {
+		return nil, err
+	}
 
-	if valid {
-		premaster := make([]byte, 48)
-		premaster[0] = 0x03
-		premaster[1] = 0x03
-		_, err := rand.Read(premaster[2:])
-		if err != nil {
-			return nil, err
+	ccs := []byte{
+		recordTypeChangeCipherSpec,
+		byte(version >> 8),
+		byte(version & 0xff),
+		0x00, 0x01,
+		0x01,
+	}
+
+	finLen := dummyFinishedLength(version, cipherSuite)
+	dummyFin := make([]byte, finLen)
+	if _, err = rand.Read(dummyFin); err != nil {
+		return nil, err
+	}
+
+	finRecord := make([]byte, 5+len(dummyFin))
+	finRecord[0] = recordTypeHandshake
+	binary.BigEndian.PutUint16(finRecord[1:3], version)
+	binary.BigEndian.PutUint16(finRecord[3:5], uint16(len(dummyFin))) // #nosec G115 -- finLen <= 80.
+	copy(finRecord[5:], dummyFin)
+
+	flight := make([]byte, 0, len(cke)+len(ccs)+len(finRecord))
+	flight = append(flight, cke...)
+	flight = append(flight, ccs...)
+	flight = append(flight, finRecord...)
+
+	return flight, nil
+}
+
+func dummyFinishedLength(version, cipherSuite uint16) int {
+	switch cipherSuite {
+	case ftls.TLS_RSA_WITH_AES_128_GCM_SHA256, ftls.TLS_RSA_WITH_AES_256_GCM_SHA384:
+		// 8-byte explicit nonce + 16-byte Finished + 16-byte GCM tag.
+		return 40
+	case ftls.TLS_RSA_WITH_AES_128_CBC_SHA256, ftls.TLS_RSA_WITH_AES_256_CBC_SHA256:
+		if version >= ftls.VersionTLS11 {
+			return 80
 		}
 
-		c, err := rsa.EncryptPKCS1v15(rand.Reader, pub, premaster) //nolint:staticcheck // SA1019 rsa.EncryptPKCS1v15 is deprecated but used intentionally
-		if err != nil {
-			return nil, err
+		return 64
+	case ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA:
+		if version >= ftls.VersionTLS11 {
+			return 48
 		}
 
-		encrypted = c
-	} else {
-		encrypted = make([]byte, pub.Size())
-		_, err := rand.Read(encrypted)
-		if err != nil {
-			return nil, err
+		return 40
+	default:
+		if version >= ftls.VersionTLS11 {
+			return 64
 		}
+
+		return 48
+	}
+}
+
+func buildClientKeyExchange(pub *rsa.PublicKey, version uint16, vector probeVector) ([]byte, error) {
+	padded, err := buildPKCS1PaddedBlock(pub.Size(), version, vector)
+	if err != nil {
+		return nil, err
+	}
+
+	encrypted, err := rsaEncryptModN(pub, padded)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(encrypted) > math.MaxUint16 {
+		return nil, fmt.Errorf("encrypted premaster secret too large: %d bytes", len(encrypted))
 	}
 
 	body := make([]byte, 2+len(encrypted))
-	binary.BigEndian.PutUint16(body[:2], uint16(len(encrypted))) // #nosec G115
+	binary.BigEndian.PutUint16(body[:2], uint16(len(encrypted))) // #nosec G115 -- checked against math.MaxUint16.
 	copy(body[2:], encrypted)
 
 	bodyLen := len(body)
@@ -284,72 +457,168 @@ func buildClientKeyExchange(pub *rsa.PublicKey, valid bool) ([]byte, error) {
 
 	record := make([]byte, 5+len(handshake))
 	record[0] = recordTypeHandshake
-	record[1] = 0x03
-	record[2] = 0x03
-	binary.BigEndian.PutUint16(record[3:5], uint16(len(handshake))) // #nosec G115
+	binary.BigEndian.PutUint16(record[1:3], version)
+	binary.BigEndian.PutUint16(record[3:5], uint16(len(handshake))) // #nosec G115 -- handshake <= 65535.
 	copy(record[5:], handshake)
 
 	return record, nil
 }
 
-func buildClientHello(host string) []byte {
-	cfg := &tls.Config{
-		ServerName: host,
-		MinVersion: ftls.VersionTLS10,
-		MaxVersion: ftls.VersionTLS12,
-		//gosec:disable G402 -- Bad Cipher Suites are intentionally used in this project
-		CipherSuites: []uint16{
-			ftls.TLS_RSA_WITH_AES_256_CBC_SHA,
-			ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
-			ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+func buildPKCS1PaddedBlock(k int, version uint16, vector probeVector) ([]byte, error) {
+	if k < 64 {
+		return nil, fmt.Errorf("RSA modulus too small: %d bytes", k)
+	}
+
+	block := make([]byte, k)
+	fillNonZero := func(dst []byte) error {
+		if _, err := rand.Read(dst); err != nil {
+			return err
+		}
+		for i := range dst {
+			if dst[i] == 0 {
+				dst[i] = 0x01
+			}
+		}
+
+		return nil
+	}
+
+	switch vector {
+	case vectorValid:
+		block[0] = 0x00
+		block[1] = 0x02
+		if err := fillNonZero(block[2 : k-49]); err != nil {
+			return nil, err
+		}
+		block[k-49] = 0x00
+		block[k-48] = byte(version >> 8)
+		block[k-47] = byte(version & 0xff)
+		if _, err := rand.Read(block[k-46:]); err != nil {
+			return nil, err
+		}
+	case vectorWrongVersion:
+		block[0] = 0x00
+		block[1] = 0x02
+		if err := fillNonZero(block[2 : k-49]); err != nil {
+			return nil, err
+		}
+		block[k-49] = 0x00
+		block[k-48] = 0x02
+		block[k-47] = 0x02
+		if _, err := rand.Read(block[k-46:]); err != nil {
+			return nil, err
+		}
+	case vectorMissingZero:
+		block[0] = 0x00
+		block[1] = 0x02
+		if err := fillNonZero(block[2:]); err != nil {
+			return nil, err
+		}
+	case vectorWrongPMSLen:
+		block[0] = 0x00
+		block[1] = 0x02
+		if err := fillNonZero(block[2 : k-51]); err != nil {
+			return nil, err
+		}
+		block[k-51] = 0x00
+		if err := fillNonZero(block[k-50:]); err != nil {
+			return nil, err
+		}
+	case vectorZeroInPrefix:
+		block[0] = 0x00
+		block[1] = 0x02
+		block[2] = 0x00
+		if err := fillNonZero(block[3:]); err != nil {
+			return nil, err
+		}
+	case vectorBadBlockType:
+		block[0] = 0x00
+		block[1] = 0x01
+		if err := fillNonZero(block[2 : k-49]); err != nil {
+			return nil, err
+		}
+		block[k-49] = 0x00
+		block[k-48] = byte(version >> 8)
+		block[k-47] = byte(version & 0xff)
+		if _, err := rand.Read(block[k-46:]); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unknown robot probe vector: %d", vector)
+	}
+
+	return block, nil
+}
+
+// rsaEncryptModN computes m^e mod N so the resulting ciphertext is strictly in [0, N).
+func rsaEncryptModN(pub *rsa.PublicKey, padded []byte) ([]byte, error) {
+	if pub == nil || pub.N == nil {
+		return nil, errors.New("missing RSA public key modulus")
+	}
+
+	m := new(big.Int).SetBytes(padded)
+	if m.Cmp(pub.N) >= 0 {
+		m.Mod(m, pub.N)
+	}
+
+	e := big.NewInt(int64(pub.E))
+	c := new(big.Int).Exp(m, e, pub.N)
+
+	out := make([]byte, pub.Size())
+	c.FillBytes(out)
+
+	return out, nil
+}
+
+func buildClientHello(host string) ([]byte, error) {
+	random := make([]byte, 32)
+	if _, err := rand.Read(random); err != nil {
+		return nil, err
+	}
+
+	msg := &ftls.ClientHelloMsg{
+		Vers:               ftls.VersionTLS12,
+		Random:             random,
+		SessionId:          []byte{},
+		ServerName:         serverNameFromHost(host),
+		CipherSuites:       staticRSACipherSuites,
+		CompressionMethods: []uint8{ftls.CompressionNone},
+		SupportedSignatureAlgorithms: []ftls.SignatureScheme{
+			ftls.PSSWithSHA256, ftls.ECDSAWithP256AndSHA256, ftls.PKCS1WithSHA256,
+			ftls.PSSWithSHA384, ftls.ECDSAWithP384AndSHA384, ftls.PKCS1WithSHA384,
+			ftls.PSSWithSHA512, ftls.ECDSAWithP521AndSHA512, ftls.PKCS1WithSHA512,
+			ftls.PKCS1WithSHA1, ftls.ECDSAWithSHA1,
 		},
 	}
 
-	random := make([]byte, 32)
-	_, _ = rand.Read(random)
-
-	hello := make([]byte, 0, 256)
-	hello = append(hello, 0x01, 0x00, 0x00, 0x00)
-	hello = append(hello, 0x03, 0x03)
-	hello = append(hello, random...)
-	hello = append(hello, 0x00)
-	hello = append(hello, 0x00, 0x06)
-	for _, s := range cfg.CipherSuites {
-		hello = binary.BigEndian.AppendUint16(hello, s)
-	}
-	hello = append(hello, 0x01, 0x00)
-
-	length := len(hello) - 4
-	if length < 0 || length > 0xffffff {
-		panic(fmt.Sprintf("client hello too large: %d bytes", length))
+	hello, err := msg.MarshalMsg(false)
+	if err != nil {
+		return nil, err
 	}
 
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(length))
-	copy(hello[1:4], lenBuf[1:4])
+	if len(hello) > math.MaxUint16 {
+		return nil, fmt.Errorf("client hello too large: %d bytes", len(hello))
+	}
 
 	record := make([]byte, 5+len(hello))
 	record[0] = recordTypeHandshake
-	record[1] = 0x03
-	record[2] = 0x03
-	binary.BigEndian.PutUint16(record[3:5], uint16(len(hello))) // #nosec G115
+	binary.BigEndian.PutUint16(record[1:3], ftls.VersionTLS12)
+	binary.BigEndian.PutUint16(record[3:5], uint16(len(hello))) // #nosec G115 -- checked against math.MaxUint16.
 	copy(record[5:], hello)
 
-	return record
+	return record, nil
 }
 
 func readTLSRecord(r io.Reader) (uint8, []byte, error) {
-	header := make([]byte, 5)
-	_, err := io.ReadFull(r, header)
-	if err != nil {
+	var header [5]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return 0, nil, err
 	}
 
 	length := int(binary.BigEndian.Uint16(header[3:5]))
 	body := make([]byte, length)
 
-	_, err = io.ReadFull(r, body)
-	if err != nil {
+	if _, err := io.ReadFull(r, body); err != nil {
 		return 0, nil, err
 	}
 
@@ -359,7 +628,7 @@ func readTLSRecord(r io.Reader) (uint8, []byte, error) {
 func readBehaviorSignature(conn net.Conn) (string, error) {
 	recordType, body, err := readTLSRecord(conn)
 	if err != nil {
-		if errors.Is(err, io.EOF) {
+		if isClosedConnection(err) {
 			return "closed", nil
 		}
 
@@ -376,4 +645,28 @@ func readBehaviorSignature(conn net.Conn) (string, error) {
 	}
 
 	return fmt.Sprintf("record:%d", recordType), nil
+}
+
+func applyContextDeadline(conn net.Conn, ctx context.Context, fallback time.Duration) error {
+	deadline := time.Now().Add(fallback)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+
+	return conn.SetDeadline(deadline)
+}
+
+func isClosedConnection(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE)
+}
+
+func serverNameFromHost(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return ""
+	}
+
+	return host
 }

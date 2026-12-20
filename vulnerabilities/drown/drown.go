@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -12,6 +13,8 @@ const (
 	notVulnerable = "no"
 	vulnerable    = "yes"
 	testFailed    = "error"
+
+	defaultCheckTimeout = 15 * time.Second
 )
 
 const (
@@ -33,17 +36,23 @@ var drownCipherSuites = []uint16{
 // profileBuilderFunc is package-level for deterministic tests.
 var profileBuilderFunc = buildProfile
 
-// DROWN checks for SSLv2 or SSLv2-export cipher support signals.
+// DROWN checks for SSLv2 support (CVE-2016-0800).
+// Export RSA cipher support without SSLv2 is recorded only as an informational signal.
 type DROWN struct {
 	Vulnerable string `json:"vulnerable"`
 	Signal     string `json:"signal"`
 }
 
-// Check reports vulnerable when SSLv2 or SSLv2-export style suites are supported.
+// Check reports vulnerable when SSLv2 is supported by the endpoint.
 func (d *DROWN) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
 	defer cancel()
 
+	return d.CheckContext(ctx, host, port)
+}
+
+// CheckContext reports vulnerable when SSLv2 is supported using ctx.
+func (d *DROWN) CheckContext(ctx context.Context, host, port string) error {
 	profile, err := profileBuilderFunc(ctx, host, port)
 	if err != nil {
 		d.Vulnerable = testFailed
@@ -52,6 +61,11 @@ func (d *DROWN) Check(host, port string) error {
 		return err
 	}
 
+	return d.CheckWithProfile(profile)
+}
+
+// CheckWithProfile evaluates an already-collected TLS profile for DROWN exposure.
+func (d *DROWN) CheckWithProfile(profile *tlsprofile.Profile) error {
 	if profile.SupportsVersion(ftls.VersionSSL20) {
 		d.Vulnerable = vulnerable
 		d.Signal = signalSSLv2Supported
@@ -59,17 +73,16 @@ func (d *DROWN) Check(host, port string) error {
 		return nil
 	}
 
+	d.Vulnerable = notVulnerable
+	d.Signal = signalNone
+
 	for _, suite := range drownCipherSuites {
 		if profile.SupportsCipherSuite(suite) {
-			d.Vulnerable = vulnerable
 			d.Signal = signalExportCipherRisk
 
 			return nil
 		}
 	}
-
-	d.Vulnerable = notVulnerable
-	d.Signal = signalNone
 
 	return nil
 }

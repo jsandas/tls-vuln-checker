@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -79,6 +80,26 @@ func TestCheckNotVulnerableWhenNoCBCSuite(t *testing.T) {
 
 	if check.Vulnerable != notVulnerable {
 		t.Fatalf("expected vulnerable=%s, got %s", notVulnerable, check.Vulnerable)
+	}
+}
+
+func TestCheckVulnerableWhenSSL30AndLegacyCBCSupported(t *testing.T) {
+	var check BEAST
+
+	for _, suite := range []uint16{0x0008, 0x0009, 0x0061, 0x0062, 0xC012} {
+		err := check.CheckWithProfile(&tlsprofile.Profile{
+			SupportedVersions: []uint16{ftls.VersionSSL30},
+			SupportedCipherSuites: map[uint16][]uint16{
+				ftls.VersionSSL30: {suite},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error for suite 0x%04x: %v", suite, err)
+		}
+
+		if check.Vulnerable != vulnerable {
+			t.Fatalf("expected vulnerable=%s for SSLv3 suite 0x%04x, got %s", vulnerable, suite, check.Vulnerable)
+		}
 	}
 }
 

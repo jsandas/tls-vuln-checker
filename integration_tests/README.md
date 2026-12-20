@@ -8,6 +8,7 @@ These tests validate vulnerability checks against multiple dockerized TLS endpoi
 - `127.0.0.1:3443` — nginx 1.2.9 + OpenSSL 1.0.1f (TLS 1.2 only)
 - `127.0.0.1:4443` — nginx 1.2.9 + OpenSSL 1.0.1f (TLS 1.0–1.2)
 - `127.0.0.1:5443` — nginx 1.2.9 + OpenSSL 1.0.1f (SSLv2/SSLv3/TLS 1.0–1.2)
+- `127.0.0.1:25`, `127.0.0.1:587` — Postfix 2.11.0 + OpenSSL 1.0.1f (STARTTLS SMTP, SSLv2–TLS 1.2)
 
 Covered checks include:
 

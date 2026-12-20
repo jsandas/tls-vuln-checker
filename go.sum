@@ -4,3 +4,5 @@ github.com/jsandas/tls-simulator v1.2.1 h1:hO+X29Xcu4k7yAFKWGVOT3HpbgONluLxZJnwi
 github.com/jsandas/tls-simulator v1.2.1/go.mod h1:7LWKonHuiTXygUCSfYlshHQYRwMxFQ9657KKk6cuavY=
 golang.org/x/crypto v0.62.0 h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
 golang.org/x/crypto v0.62.0/go.mod h1:qywgRrkk8CUzHAezvsBJWGQjrBXHTAgebh8POubonFg=
+golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
+golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

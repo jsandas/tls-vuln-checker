@@ -31,9 +31,6 @@ linters:
       - std-error-handling
       - common-false-positives
     rules:
-      - source: 'TODO'
-        linters: [ godot ]
       - path: '_test\.go'
         linters:
           - errcheck
-          - gosec

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -42,19 +44,31 @@ type stubConn struct {
 	writeErr         error
 	setWriteDeadline error
 	setReadDeadline  error
+	readBuf          bytes.Buffer
 }
 
 func (c *stubConn) Read(p []byte) (int, error) {
+	if c.readBuf.Len() > 0 {
+		return c.readBuf.Read(p)
+	}
+
 	if c.idx >= len(c.chunks) {
 		return 0, io.EOF
 	}
 
 	chunk := c.chunks[c.idx]
 	c.idx++
+	if len(chunk.data) > 0 {
+		c.readBuf.Write(chunk.data)
+		n, _ := c.readBuf.Read(p)
+		if c.readBuf.Len() == 0 {
+			return n, chunk.err
+		}
 
-	n := copy(p, chunk.data)
+		return n, nil
+	}
 
-	return n, chunk.err
+	return 0, chunk.err
 }
 
 func (c *stubConn) Write(p []byte) (int, error) {
@@ -82,13 +96,13 @@ func stubNoopStartTLS(t *testing.T) {
 	t.Cleanup(func() { startTLSFunc = old })
 }
 
-func buildServerHelloRecord(t *testing.T, compressionMethod uint8) []byte {
+func buildServerHelloRecord(t *testing.T, suite uint16, compressionMethod uint8) []byte {
 	t.Helper()
 
 	sh := &ftls.ServerHelloMsg{
 		Vers:              ftls.VersionTLS12,
 		Random:            make([]byte, 32),
-		CipherSuite:       ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
+		CipherSuite:       suite,
 		CompressionMethod: compressionMethod,
 	}
 
@@ -97,7 +111,7 @@ func buildServerHelloRecord(t *testing.T, compressionMethod uint8) []byte {
 		t.Fatalf("failed to marshal ServerHello: %v", err)
 	}
 
-	rec, err := createTLSRecord(msg)
+	rec, err := createTLSRecordForVersion(msg, ftls.VersionTLS12)
 	if err != nil {
 		t.Fatalf("failed to wrap ServerHello record: %v", err)
 	}
@@ -122,7 +136,7 @@ func TestProbeCompressionSupport(t *testing.T) {
 	t.Run("compression negotiated", func(t *testing.T) {
 		stubNoopStartTLS(t)
 
-		rec := buildServerHelloRecord(t, 0x01)
+		rec := buildServerHelloRecord(t, ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ftls.CompressionDeflate)
 		oldDial := dialContextFunc
 		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
 			return &stubConn{chunks: []readChunk{{data: rec, err: io.EOF}}}, nil
@@ -142,7 +156,7 @@ func TestProbeCompressionSupport(t *testing.T) {
 	t.Run("null compression negotiated", func(t *testing.T) {
 		stubNoopStartTLS(t)
 
-		rec := buildServerHelloRecord(t, ftls.CompressionNone)
+		rec := buildServerHelloRecord(t, ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ftls.CompressionNone)
 		oldDial := dialContextFunc
 		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
 			return &stubConn{chunks: []readChunk{{data: rec, err: io.EOF}}}, nil
@@ -159,19 +173,7 @@ func TestProbeCompressionSupport(t *testing.T) {
 		}
 	})
 
-	t.Run("sendClientHello error", func(t *testing.T) {
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return nil, errors.New("dial failed")
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		if _, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12); err == nil {
-			t.Fatal("expected dial error")
-		}
-	})
-
-	t.Run("extractServerHello alert error", func(t *testing.T) {
+	t.Run("alert returns tlsAlertError", func(t *testing.T) {
 		stubNoopStartTLS(t)
 
 		alert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}
@@ -181,277 +183,113 @@ func TestProbeCompressionSupport(t *testing.T) {
 		}
 		t.Cleanup(func() { dialContextFunc = oldDial })
 
-		if _, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12); err == nil {
-			t.Fatal("expected alert error")
-		}
-	})
-
-	t.Run("malformed ServerHello fails unmarshal", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		badSH := []byte{0x16, 0x03, 0x03, 0x00, 0x06, 0x02, 0x00, 0x00, 0x02, 0x03, 0x03}
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{chunks: []readChunk{{data: badSH, err: io.EOF}}}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
 		_, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12)
-		if err == nil || !strings.Contains(err.Error(), "failed to unmarshal ServerHello") {
-			t.Fatalf("expected unmarshal error, got %v", err)
+		if err == nil || !isProtocolResponseError(err) {
+			t.Fatalf("expected tlsAlertError, got %v", err)
 		}
 	})
 }
 
-func TestBuildCompressionClientHello(t *testing.T) {
-	for _, host := range []string{"example.com", "127.0.0.1"} {
-		rec, err := buildCompressionClientHello(ftls.VersionTLS12, host)
-		if err != nil {
-			t.Fatalf("unexpected error for %s: %v", host, err)
-		}
+func TestBuildCompressionClientHelloVersionAndOrder(t *testing.T) {
+	if compressionProbeMethods[0] != ftls.CompressionDeflate {
+		t.Fatalf("expected DEFLATE offered before Null, got %v", compressionProbeMethods)
+	}
 
-		if len(rec) < 6 || rec[0] != 0x16 {
-			t.Fatalf("unexpected record for %s: len=%d type=%x", host, len(rec), rec[0])
-		}
+	if compressionProbeMethods[len(compressionProbeMethods)-1] != ftls.CompressionNone {
+		t.Fatalf("expected Null offered last, got %v", compressionProbeMethods)
+	}
+
+	suites := compressionProbeCipherSuites(ftls.VersionTLS12)
+	if !slices.Contains(suites, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256) {
+		t.Fatal("expected modern AEAD suite in TLS 1.2 compression probe")
+	}
+
+	ssl3Rec, err := buildCompressionClientHello(ftls.VersionSSL30, "example.com")
+	if err != nil {
+		t.Fatalf("unexpected SSLv3 ClientHello error: %v", err)
+	}
+
+	if binary.BigEndian.Uint16(ssl3Rec[1:3]) != ftls.VersionSSL30 {
+		t.Fatalf("expected SSLv3 record version 0x0300, got 0x%04x", binary.BigEndian.Uint16(ssl3Rec[1:3]))
+	}
+
+	tls10Rec, err := buildCompressionClientHello(ftls.VersionTLS10, "example.com")
+	if err != nil {
+		t.Fatalf("unexpected TLS 1.0 ClientHello error: %v", err)
+	}
+
+	if binary.BigEndian.Uint16(tls10Rec[1:3]) != ftls.VersionTLS10 {
+		t.Fatalf("expected TLS 1.0 record version 0x0301, got 0x%04x", binary.BigEndian.Uint16(tls10Rec[1:3]))
 	}
 }
 
-func TestCreateTLSRecordTooLarge(t *testing.T) {
-	_, err := createTLSRecord(make([]byte, 65536))
+func TestParseDHPrimeBits(t *testing.T) {
+	p512 := make([]byte, 64)
+	p512[0] = 0x80
+	ske := make([]byte, 2+len(p512)+4)
+	binary.BigEndian.PutUint16(ske[:2], uint16(len(p512)))
+	copy(ske[2:], p512)
+
+	if got := parseDHPrimeBits(ske); got != 512 {
+		t.Fatalf("expected 512 bits, got %d", got)
+	}
+
+	if got := parseDHPrimeBits([]byte{0x00}); got != 0 {
+		t.Fatalf("expected 0 for short input, got %d", got)
+	}
+}
+
+func TestReadRawHandshakeResponseExtractsDHPrimeBits(t *testing.T) {
+	sh := &ftls.ServerHelloMsg{
+		Vers:              ftls.VersionTLS12,
+		Random:            make([]byte, 32),
+		CipherSuite:       ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA,
+		CompressionMethod: ftls.CompressionNone,
+	}
+	shBytes, err := sh.Marshal()
+	if err != nil {
+		t.Fatalf("marshal ServerHello: %v", err)
+	}
+
+	p768 := make([]byte, 96)
+	p768[0] = 0x80
+	skeBody := make([]byte, 2+len(p768)+2)
+	binary.BigEndian.PutUint16(skeBody[:2], uint16(len(p768)))
+	copy(skeBody[2:], p768)
+	skeMsg := make([]byte, 4+len(skeBody))
+	skeMsg[0] = ftls.TypeServerKeyExchange
+	skeMsg[3] = byte(len(skeBody))
+	copy(skeMsg[4:], skeBody)
+
+	doneMsg := []byte{ftls.TypeServerHelloDone, 0x00, 0x00, 0x00}
+	combined := append(append(shBytes, skeMsg...), doneMsg...)
+
+	rec1, err := createTLSRecordForVersion(combined[:40], ftls.VersionTLS12)
+	if err != nil {
+		t.Fatalf("create record 1: %v", err)
+	}
+
+	rec2, err := createTLSRecordForVersion(combined[40:], ftls.VersionTLS12)
+	if err != nil {
+		t.Fatalf("create record 2: %v", err)
+	}
+
+	conn := &stubConn{chunks: []readChunk{{data: append(rec1, rec2...)}}}
+	res, err := readRawHandshakeResponse(conn)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if res.DHPrimeBits != 768 {
+		t.Fatalf("expected DHPrimeBits=768, got %d", res.DHPrimeBits)
+	}
+}
+
+func TestCreateTLSRecordForVersionTooLarge(t *testing.T) {
+	_, err := createTLSRecordForVersion(make([]byte, 65536), ftls.VersionTLS12)
 	if err == nil || !strings.Contains(err.Error(), "handshake message too large") {
 		t.Fatalf("expected too large error, got %v", err)
 	}
-}
-
-func TestSendClientHello(t *testing.T) {
-	t.Run("dial error", func(t *testing.T) {
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return nil, errors.New("dial boom")
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		_, err := sendClientHello(context.Background(), time.Second, "example.com", "443", []byte{1})
-		if err == nil || !strings.Contains(err.Error(), "connection failed:") {
-			t.Fatalf("expected wrapped connection error, got %v", err)
-		}
-	})
-
-	t.Run("starttls error", func(t *testing.T) {
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		oldStart := startTLSFunc
-		startTLSFunc = func(context.Context, net.Conn, string) error {
-			return errors.New("st boom")
-		}
-		t.Cleanup(func() { startTLSFunc = oldStart })
-
-		_, err := sendClientHello(context.Background(), time.Second, "example.com", "443", []byte{1})
-		if err == nil || !strings.Contains(err.Error(), "starttls:") {
-			t.Fatalf("expected wrapped starttls error, got %v", err)
-		}
-	})
-
-	t.Run("set write deadline error", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{setWriteDeadline: errors.New("wd boom")}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		if _, err := sendClientHello(context.Background(), time.Second, "example.com", "443", []byte{1}); err == nil {
-			t.Fatal("expected write deadline error")
-		}
-	})
-
-	t.Run("write error", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{writeErr: errors.New("w boom")}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		if _, err := sendClientHello(context.Background(), time.Second, "example.com", "443", []byte{1}); err == nil {
-			t.Fatal("expected write error")
-		}
-	})
-
-	t.Run("set read deadline error", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{setReadDeadline: errors.New("rd boom")}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		if _, err := sendClientHello(context.Background(), time.Second, "example.com", "443", []byte{1}); err == nil {
-			t.Fatal("expected read deadline error")
-		}
-	})
-
-	t.Run("multi-chunk read then EOF", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{
-				chunks: []readChunk{
-					{data: []byte("abc")},
-					{data: []byte("def"), err: io.EOF},
-				},
-			}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		got, err := sendClientHello(context.Background(), time.Second, "example.com", "443", []byte{1})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if string(got) != "abcdef" {
-			t.Fatalf("expected abcdef, got %q", got)
-		}
-	})
-
-	t.Run("read data then timeout", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{
-				chunks: []readChunk{
-					{data: []byte("partial"), err: timeoutErr{}},
-				},
-			}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		got, err := sendClientHello(context.Background(), time.Second, "example.com", "443", []byte{1})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if string(got) != "partial" {
-			t.Fatalf("expected partial, got %q", got)
-		}
-	})
-
-	t.Run("empty EOF returns error", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{chunks: []readChunk{{err: io.EOF}}}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		_, err := sendClientHello(context.Background(), time.Second, "example.com", "443", []byte{1})
-		if !errors.Is(err, io.EOF) {
-			t.Fatalf("expected io.EOF, got %v", err)
-		}
-	})
-
-	t.Run("partial data with non-timeout error", func(t *testing.T) {
-		stubNoopStartTLS(t)
-
-		readErr := errors.New("connection reset")
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{chunks: []readChunk{{data: []byte("part"), err: readErr}}}, nil
-		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
-
-		_, err := sendClientHello(context.Background(), time.Second, "example.com", "443", []byte{1})
-		if !errors.Is(err, readErr) {
-			t.Fatalf("expected %v, got %v", readErr, err)
-		}
-	})
-}
-
-func TestExtractServerHello(t *testing.T) {
-	t.Run("2-byte alert", func(t *testing.T) {
-		alert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}
-		_, err := extractServerHello(alert)
-		if err == nil || !strings.Contains(err.Error(), "tls alert: level=2 description=40") {
-			t.Fatalf("unexpected alert error: %v", err)
-		}
-	})
-
-	t.Run("malformed alert", func(t *testing.T) {
-		alert := []byte{0x15, 0x03, 0x03, 0x00, 0x01, 0x02}
-		_, err := extractServerHello(alert)
-		if err == nil || !strings.Contains(err.Error(), "tls alert with malformed payload length 1") {
-			t.Fatalf("unexpected malformed alert error: %v", err)
-		}
-	})
-
-	t.Run("truncated TLS record", func(t *testing.T) {
-		_, err := extractServerHello([]byte{0x16, 0x03, 0x03, 0x00, 0x10, 0x02})
-		if err == nil || !strings.Contains(err.Error(), "no ServerHello found") {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	t.Run("skips preceding handshake message", func(t *testing.T) {
-		helloRequest := []byte{0x00, 0x00, 0x00, 0x00}
-		sh := &ftls.ServerHelloMsg{
-			Vers:              tls.VersionTLS12,
-			Random:            make([]byte, 32),
-			CipherSuite:       tls.TLS_RSA_WITH_AES_128_CBC_SHA,
-			CompressionMethod: 0x01,
-		}
-		shMsg, err := sh.Marshal()
-		if err != nil {
-			t.Fatalf("failed to marshal ServerHello: %v", err)
-		}
-
-		combined := append(append([]byte(nil), helloRequest...), shMsg...)
-		rec, err := createTLSRecord(combined)
-		if err != nil {
-			t.Fatalf("failed to wrap record: %v", err)
-		}
-
-		got, err := extractServerHello(rec)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if !bytes.Equal(got, shMsg) {
-			t.Fatalf("expected extracted ServerHello to match")
-		}
-	})
-
-	t.Run("truncated handshake message inside record", func(t *testing.T) {
-		rec := []byte{0x16, 0x03, 0x03, 0x00, 0x05, 0x02, 0x00, 0x00, 0x10, 0x00}
-		_, err := extractServerHello(rec)
-		if err == nil || !strings.Contains(err.Error(), "no ServerHello found") {
-			t.Fatalf("unexpected error: %v", err)
-		}
-	})
-
-	t.Run("skips non-handshake record before ServerHello", func(t *testing.T) {
-		ccs := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
-		shRec := buildServerHelloRecord(t, 0x01)
-		data := append(append([]byte(nil), ccs...), shRec...)
-
-		got, err := extractServerHello(data)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-
-		if len(got) == 0 || got[0] != ftls.TypeServerHello {
-			t.Fatalf("expected ServerHello message, got %x", got)
-		}
-	})
 }
 
 func TestIsTimeoutError(t *testing.T) {

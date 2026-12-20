@@ -4,22 +4,21 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
-	tlssim "github.com/jsandas/tls-simulator/simulator"
 )
 
 func TestBuildValidatesInputs(t *testing.T) {
 	p := NewProfiler()
 
-	_, err := p.Build(nil, "127.0.0.1", "443") //nolint:staticcheck // SA1012 this is intentionally passing a nil context to test validation
+	_, err := p.Build(nil, "127.0.0.1", "443") //nolint:staticcheck // SA1012 intentionally tests nil context validation
 	if err == nil {
 		t.Fatal("expected error for nil context")
 	}
@@ -36,7 +35,7 @@ func TestBuildValidatesInputs(t *testing.T) {
 }
 
 func TestBuildDetectsTLS12Server(t *testing.T) {
-	stubSimulatorError(t)
+	stubRawProbesError(t)
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 		rw.WriteHeader(http.StatusOK)
@@ -74,78 +73,117 @@ func TestBuildDetectsTLS12Server(t *testing.T) {
 	}
 }
 
-func TestBuildHandlesStartTLSError(t *testing.T) {
-	stubSimulatorError(t)
-
-	old := startTLSFunc
-	startTLSFunc = func(_ context.Context, _ net.Conn, _ string) error {
-		return errors.New("starttls-failure")
+func TestBuildReturnsErrorWhenHostUnreachable(t *testing.T) {
+	oldDial := dialContextFunc
+	dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("connection refused")
 	}
-	t.Cleanup(func() { startTLSFunc = old })
+	t.Cleanup(func() { dialContextFunc = oldDial })
 
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
-		rw.WriteHeader(http.StatusOK)
-	}))
-	srv.TLS = &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		MaxVersion: tls.VersionTLS12,
+	oldRaw := performRawTLSHandshakeFunc
+	oldSSLv2 := performRawSSLv2HandshakeFunc
+	performRawTLSHandshakeFunc = func(context.Context, time.Duration, string, string, uint16, []uint16, []uint8) (*rawHandshakeResult, error) {
+		return nil, errors.New("connection refused")
 	}
-	srv.StartTLS()
-	defer srv.Close()
-
-	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
-	if err != nil {
-		t.Fatalf("failed to parse test server address: %v", err)
+	performRawSSLv2HandshakeFunc = func(context.Context, time.Duration, string, string) (*rawSSLv2Result, error) {
+		return nil, errors.New("connection refused")
 	}
+	t.Cleanup(func() {
+		performRawTLSHandshakeFunc = oldRaw
+		performRawSSLv2HandshakeFunc = oldSSLv2
+	})
 
 	p := NewProfiler()
-	profile, err := p.Build(context.Background(), host, port)
-	if err != nil {
-		t.Fatalf("unexpected build error: %v", err)
+	_, err := p.Build(context.Background(), "127.0.0.1", "443")
+	if err == nil {
+		t.Fatal("expected error when host is unreachable")
 	}
 
-	if len(profile.SupportedVersions) != 0 {
-		t.Fatalf("expected no supported versions when starttls fails, got: %v", profile.SupportedVersions)
-	}
-
-	if len(profile.VersionProbeErrors) == 0 {
-		t.Fatalf("expected version probe errors when starttls fails")
+	if !strings.Contains(err.Error(), "unable to reach TLS endpoint") {
+		t.Fatalf("expected unreachable error, got: %v", err)
 	}
 }
 
-func TestBuildMergesSimulatorProbeData(t *testing.T) {
+func TestBuildHandlesProtocolAlertWithNoSupportedVersions(t *testing.T) {
+	oldDial := dialContextFunc
+	dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("go tls disabled")
+	}
+	t.Cleanup(func() { dialContextFunc = oldDial })
+
+	oldRaw := performRawTLSHandshakeFunc
+	oldSSLv2 := performRawSSLv2HandshakeFunc
+	performRawTLSHandshakeFunc = func(context.Context, time.Duration, string, string, uint16, []uint16, []uint8) (*rawHandshakeResult, error) {
+		return nil, &tlsAlertError{Level: 2, Description: 70}
+	}
+	performRawSSLv2HandshakeFunc = func(context.Context, time.Duration, string, string) (*rawSSLv2Result, error) {
+		return nil, &tlsAlertError{Level: 2, Description: 70}
+	}
+	t.Cleanup(func() {
+		performRawTLSHandshakeFunc = oldRaw
+		performRawSSLv2HandshakeFunc = oldSSLv2
+	})
+
+	p := NewProfiler()
+	profile, err := p.Build(context.Background(), "127.0.0.1", "443")
+	if err != nil {
+		t.Fatalf("expected nil error when server replied with TLS alerts, got: %v", err)
+	}
+
+	if len(profile.SupportedVersions) != 0 {
+		t.Fatalf("expected no supported versions, got: %v", profile.SupportedVersions)
+	}
+
+	if len(profile.VersionProbeErrors) == 0 {
+		t.Fatal("expected version probe errors to be recorded")
+	}
+}
+
+func TestBuildMergesRawProbeDataAndDHBits(t *testing.T) {
 	oldStartTLS := startTLSFunc
 	startTLSFunc = func(_ context.Context, _ net.Conn, _ string) error {
 		return errors.New("force go probe failure")
 	}
 	t.Cleanup(func() { startTLSFunc = oldStartTLS })
 
-	oldSimulator := performSimulatorHandshakeFunc
-	oldSSLv2Simulator := performSimulatorSSLv2HandshakeFunc
-	performSimulatorHandshakeFunc = func(
+	oldRaw := performRawTLSHandshakeFunc
+	oldSSLv2 := performRawSSLv2HandshakeFunc
+	performRawTLSHandshakeFunc = func(
+		_ context.Context,
+		_ time.Duration,
+		_, _ string,
 		protocolVer uint16,
 		ciphers []uint16,
-		_ []ftls.CurveID,
-		_ string,
-	) (*tlssim.TLSHandshakeResult, error) {
-		if len(ciphers) == 0 && protocolVer == tls.VersionTLS10 {
-			return &tlssim.TLSHandshakeResult{Protocol: int(tls.VersionTLS10)}, nil
+		compressions []uint8,
+	) (*rawHandshakeResult, error) {
+		if len(compressions) > 0 && protocolVer == ftls.VersionTLS10 {
+			return &rawHandshakeResult{Protocol: ftls.VersionTLS10, CompressionMethod: ftls.CompressionNone}, nil
+		}
+
+		if len(ciphers) == 0 && protocolVer == ftls.VersionTLS10 {
+			return &rawHandshakeResult{Protocol: ftls.VersionTLS10, DHPrimeBits: 1024}, nil
 		}
 
 		if len(ciphers) == 1 && protocolVer == ftls.VersionTLS10 && ciphers[0] == ftls.TLS_RSA_WITH_RC4_128_SHA {
-			return &tlssim.TLSHandshakeResult{
-				Protocol: int(ftls.VersionTLS10),
-				Cipher:   ftls.TLS_RSA_WITH_RC4_128_SHA,
-			}, nil
+			return &rawHandshakeResult{Protocol: ftls.VersionTLS10, Cipher: ftls.TLS_RSA_WITH_RC4_128_SHA}, nil
 		}
 
-		return nil, errors.New("unsupported probe")
+		if len(ciphers) == 1 && protocolVer == ftls.VersionTLS10 && ciphers[0] == ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA {
+			return &rawHandshakeResult{Protocol: ftls.VersionTLS10, Cipher: ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA, DHPrimeBits: 768}, nil
+		}
+
+		return nil, &tlsAlertError{Level: 2, Description: 40}
 	}
-	performSimulatorSSLv2HandshakeFunc = func([]uint32, string) (*tlssim.SSLv2HandshakeResult, error) {
-		return nil, errors.New("unsupported sslv2 probe")
+	performRawSSLv2HandshakeFunc = func(context.Context, time.Duration, string, string) (*rawSSLv2Result, error) {
+		return &rawSSLv2Result{
+			Protocol: ftls.VersionSSL20,
+			Ciphers:  []uint32{ftls.SSL2_RC4_128_WITH_MD5},
+		}, nil
 	}
-	t.Cleanup(func() { performSimulatorHandshakeFunc = oldSimulator })
-	t.Cleanup(func() { performSimulatorSSLv2HandshakeFunc = oldSSLv2Simulator })
+	t.Cleanup(func() {
+		performRawTLSHandshakeFunc = oldRaw
+		performRawSSLv2HandshakeFunc = oldSSLv2
+	})
 
 	p := NewProfiler()
 	profile, err := p.Build(context.Background(), "127.0.0.1", "443")
@@ -154,45 +192,23 @@ func TestBuildMergesSimulatorProbeData(t *testing.T) {
 	}
 
 	if !profile.SupportsVersion(ftls.VersionTLS10) {
-		t.Fatalf("expected TLS 1.0 support from simulator probe, got: %v", profile.SupportedVersions)
-	}
-
-	if !profile.SupportsCipherSuite(ftls.TLS_RSA_WITH_RC4_128_SHA) {
-		t.Fatalf("expected RC4 suite support from simulator probe, got: %v", profile.SupportedCipherSuites)
-	}
-}
-
-func TestBuildMergesSimulatorSSLv2Support(t *testing.T) {
-	oldStartTLS := startTLSFunc
-	startTLSFunc = func(_ context.Context, _ net.Conn, _ string) error {
-		return errors.New("force go probe failure")
-	}
-	t.Cleanup(func() { startTLSFunc = oldStartTLS })
-
-	oldSimulator := performSimulatorHandshakeFunc
-	oldSSLv2Simulator := performSimulatorSSLv2HandshakeFunc
-	performSimulatorHandshakeFunc = func(
-		_ uint16,
-		_ []uint16,
-		_ []ftls.CurveID,
-		_ string,
-	) (*tlssim.TLSHandshakeResult, error) {
-		return nil, errors.New("unsupported tls probe")
-	}
-	performSimulatorSSLv2HandshakeFunc = func([]uint32, string) (*tlssim.SSLv2HandshakeResult, error) {
-		return &tlssim.SSLv2HandshakeResult{Protocol: int(ftls.VersionSSL20)}, nil
-	}
-	t.Cleanup(func() { performSimulatorHandshakeFunc = oldSimulator })
-	t.Cleanup(func() { performSimulatorSSLv2HandshakeFunc = oldSSLv2Simulator })
-
-	p := NewProfiler()
-	profile, err := p.Build(context.Background(), "127.0.0.1", "443")
-	if err != nil {
-		t.Fatalf("unexpected build error: %v", err)
+		t.Fatalf("expected TLS 1.0 support, got: %v", profile.SupportedVersions)
 	}
 
 	if !profile.SupportsVersion(ftls.VersionSSL20) {
-		t.Fatalf("expected SSLv2 support from simulator probe, got: %v", profile.SupportedVersions)
+		t.Fatalf("expected SSLv2 support, got: %v", profile.SupportedVersions)
+	}
+
+	if !profile.SupportsSSLv2CipherSuite(ftls.SSL2_RC4_128_WITH_MD5) {
+		t.Fatalf("expected SSLv2 RC4 cipher suite, got: %v", profile.SSLv2CipherSuites)
+	}
+
+	if !profile.SupportsCipherSuite(ftls.TLS_RSA_WITH_RC4_128_SHA) {
+		t.Fatalf("expected RC4 suite support, got: %v", profile.SupportedCipherSuites)
+	}
+
+	if got := profile.MinDHGroupBits(); got != 768 {
+		t.Fatalf("expected MinDHGroupBits=768, got %d", got)
 	}
 }
 
@@ -201,6 +217,11 @@ func TestProfileHelpers(t *testing.T) {
 		SupportedVersions: []uint16{ftls.VersionTLS12},
 		SupportedCipherSuites: map[uint16][]uint16{
 			ftls.VersionTLS12: {ftls.TLS_RSA_WITH_AES_128_CBC_SHA},
+		},
+		SSLv2CipherSuites: []uint32{ftls.SSL2_RC4_128_WITH_MD5},
+		DHGroupBits: map[uint16]int{
+			ftls.VersionTLS10: 1024,
+			ftls.VersionTLS12: 2048,
 		},
 	}
 
@@ -220,6 +241,14 @@ func TestProfileHelpers(t *testing.T) {
 		t.Fatal("expected SupportsCipherSuite to report missing suite as unsupported")
 	}
 
+	if !p.SupportsSSLv2CipherSuite(ftls.SSL2_RC4_128_WITH_MD5) {
+		t.Fatal("expected SupportsSSLv2CipherSuite to report configured suite")
+	}
+
+	if p.MinDHGroupBits() != 1024 {
+		t.Fatalf("expected MinDHGroupBits=1024, got %d", p.MinDHGroupBits())
+	}
+
 	suites := p.CipherSuitesForVersion(ftls.VersionTLS12)
 	if len(suites) != 1 {
 		t.Fatalf("expected one suite, got %d", len(suites))
@@ -229,22 +258,6 @@ func TestProfileHelpers(t *testing.T) {
 	if p.SupportedCipherSuites[ftls.VersionTLS12][0] != ftls.TLS_RSA_WITH_AES_128_CBC_SHA {
 		t.Fatal("expected CipherSuitesForVersion to return a copy")
 	}
-}
-
-func stubSimulatorError(t *testing.T) {
-	t.Helper()
-
-	old := performSimulatorHandshakeFunc
-	oldSSLv2 := performSimulatorSSLv2HandshakeFunc
-	performSimulatorHandshakeFunc = func(uint16, []uint16, []ftls.CurveID, string) (*tlssim.TLSHandshakeResult, error) {
-		return nil, errors.New("simulator disabled for this test")
-	}
-	performSimulatorSSLv2HandshakeFunc = func([]uint32, string) (*tlssim.SSLv2HandshakeResult, error) {
-		return nil, errors.New("simulator disabled for this test")
-	}
-
-	t.Cleanup(func() { performSimulatorHandshakeFunc = old })
-	t.Cleanup(func() { performSimulatorSSLv2HandshakeFunc = oldSSLv2 })
 }
 
 func TestNilProfileHelpers(t *testing.T) {
@@ -258,41 +271,52 @@ func TestNilProfileHelpers(t *testing.T) {
 		t.Fatal("expected nil profile SupportsCipherSuite to return false")
 	}
 
+	if p.SupportsSSLv2CipherSuite(ftls.SSL2_RC4_128_WITH_MD5) {
+		t.Fatal("expected nil profile SupportsSSLv2CipherSuite to return false")
+	}
+
+	if p.MinDHGroupBits() != 0 {
+		t.Fatal("expected nil profile MinDHGroupBits to return 0")
+	}
+
 	if got := p.CipherSuitesForVersion(ftls.VersionTLS12); got != nil {
 		t.Fatalf("expected nil suites for nil profile, got %v", got)
 	}
 }
 
 func TestBuildDefaultTimeoutAndCompressionSorting(t *testing.T) {
-	stubNoopStartTLS(t)
-
-	shRec := buildServerHelloRecord(t, 0x01)
 	oldDial := dialContextFunc
 	dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-		return &stubConn{chunks: []readChunk{{data: shRec, err: io.EOF}}}, nil
+		return nil, errors.New("go tls disabled")
 	}
 	t.Cleanup(func() { dialContextFunc = oldDial })
 
-	oldSim := performSimulatorHandshakeFunc
-	oldSSLv2 := performSimulatorSSLv2HandshakeFunc
-	performSimulatorHandshakeFunc = func(
+	oldRaw := performRawTLSHandshakeFunc
+	oldSSLv2 := performRawSSLv2HandshakeFunc
+	performRawTLSHandshakeFunc = func(
+		_ context.Context,
+		_ time.Duration,
+		_, _ string,
 		protocolVer uint16,
 		ciphers []uint16,
-		_ []ftls.CurveID,
-		_ string,
-	) (*tlssim.TLSHandshakeResult, error) {
-		if len(ciphers) == 0 && (protocolVer == tls.VersionTLS10 || protocolVer == tls.VersionTLS12 || protocolVer == tls.VersionTLS13) {
-			return &tlssim.TLSHandshakeResult{Protocol: int(protocolVer)}, nil
+		compressions []uint8,
+	) (*rawHandshakeResult, error) {
+		if len(compressions) > 0 && (protocolVer == ftls.VersionTLS10 || protocolVer == ftls.VersionTLS12) {
+			return &rawHandshakeResult{Protocol: protocolVer, CompressionMethod: ftls.CompressionDeflate}, nil
 		}
 
-		return nil, errors.New("unsupported")
+		if len(ciphers) == 0 && (protocolVer == ftls.VersionTLS10 || protocolVer == ftls.VersionTLS12 || protocolVer == ftls.VersionTLS13) {
+			return &rawHandshakeResult{Protocol: protocolVer}, nil
+		}
+
+		return nil, &tlsAlertError{Level: 2, Description: 40}
 	}
-	performSimulatorSSLv2HandshakeFunc = func([]uint32, string) (*tlssim.SSLv2HandshakeResult, error) {
-		return nil, errors.New("unsupported sslv2")
+	performRawSSLv2HandshakeFunc = func(context.Context, time.Duration, string, string) (*rawSSLv2Result, error) {
+		return nil, &tlsAlertError{Level: 2, Description: 40}
 	}
 	t.Cleanup(func() {
-		performSimulatorHandshakeFunc = oldSim
-		performSimulatorSSLv2HandshakeFunc = oldSSLv2
+		performRawTLSHandshakeFunc = oldRaw
+		performRawSSLv2HandshakeFunc = oldSSLv2
 	})
 
 	p := &Profiler{Timeout: 0}
@@ -319,43 +343,49 @@ func TestBuildDefaultTimeoutAndCompressionSorting(t *testing.T) {
 	}
 }
 
-func TestSimulatorNilResultsAndHelpers(t *testing.T) {
-	oldSim := performSimulatorHandshakeFunc
-	oldSSLv2 := performSimulatorSSLv2HandshakeFunc
-	performSimulatorHandshakeFunc = func(uint16, []uint16, []ftls.CurveID, string) (*tlssim.TLSHandshakeResult, error) {
+func TestRawProberNilResultsAndSuiteCoverage(t *testing.T) {
+	oldRaw := performRawTLSHandshakeFunc
+	oldSSLv2 := performRawSSLv2HandshakeFunc
+	performRawTLSHandshakeFunc = func(context.Context, time.Duration, string, string, uint16, []uint16, []uint8) (*rawHandshakeResult, error) {
 		return nil, nil
 	}
-	performSimulatorSSLv2HandshakeFunc = func([]uint32, string) (*tlssim.SSLv2HandshakeResult, error) {
+	performRawSSLv2HandshakeFunc = func(context.Context, time.Duration, string, string) (*rawSSLv2Result, error) {
 		return nil, nil
 	}
 	t.Cleanup(func() {
-		performSimulatorHandshakeFunc = oldSim
-		performSimulatorSSLv2HandshakeFunc = oldSSLv2
+		performRawTLSHandshakeFunc = oldRaw
+		performRawSSLv2HandshakeFunc = oldSSLv2
 	})
 
-	if _, err := probeVersionWithSimulator("example.com", "443", ftls.VersionSSL20); err == nil || !strings.Contains(err.Error(), "nil sslv2 result") {
+	if _, _, _, err := probeVersionRaw(context.Background(), time.Second, "example.com", "443", ftls.VersionSSL20); err == nil || !strings.Contains(err.Error(), "nil sslv2 result") {
 		t.Fatalf("expected nil sslv2 result error, got %v", err)
 	}
 
-	if _, err := probeVersionWithSimulator("example.com", "443", ftls.VersionTLS12); err == nil || !strings.Contains(err.Error(), "nil result") {
+	if _, _, _, err := probeVersionRaw(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12); err == nil || !strings.Contains(err.Error(), "nil result") {
 		t.Fatalf("expected nil result error, got %v", err)
 	}
 
-	got, err := probeCipherSuiteWithSimulator("example.com", "443", ftls.VersionSSL20, ftls.TLS_RSA_WITH_RC4_128_SHA)
+	got, _, err := probeCipherSuiteRaw(context.Background(), time.Second, "example.com", "443", ftls.VersionSSL20, ftls.TLS_RSA_WITH_RC4_128_SHA)
 	if err != nil || got {
 		t.Fatalf("expected (false, nil) for SSLv2 cipher probe, got (%v, %v)", got, err)
 	}
 
-	if _, err := probeCipherSuiteWithSimulator("example.com", "443", ftls.VersionTLS12, ftls.TLS_RSA_WITH_RC4_128_SHA); err == nil || !strings.Contains(err.Error(), "nil result") {
+	if _, _, err := probeCipherSuiteRaw(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12, ftls.TLS_RSA_WITH_RC4_128_SHA); err == nil || !strings.Contains(err.Error(), "nil result") {
 		t.Fatalf("expected nil result error for cipher probe, got %v", err)
 	}
 
-	if got := serverNameFromHost("example.com"); got != "example.com" {
-		t.Fatalf("expected example.com, got %q", got)
-	}
-
-	if got := serverNameFromHost("127.0.0.1"); got != "" {
-		t.Fatalf("expected empty string for IP, got %q", got)
+	tls12Suites := simulatorCipherSuitesForVersion(ftls.VersionTLS12)
+	for _, want := range []uint16{
+		ftls.TLS_RSA_EXPORT_WITH_RC2_CBC_40_MD5,
+		ftls.TLS_DHE_DSS_EXPORT_WITH_DES40_CBC_SHA,
+		ftls.TLS_DHE_RSA_EXPORT_WITH_DES40_CBC_SHA,
+		ftls.TLS_DHE_DSS_EXPORT1024_WITH_DES_CBC_SHA,
+		ftls.TLS_DHE_DSS_EXPORT1024_WITH_RC4_56_SHA,
+		ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+	} {
+		if !slices.Contains(tls12Suites, want) {
+			t.Fatalf("expected simulatorCipherSuitesForVersion to include 0x%04x", want)
+		}
 	}
 
 	if got := simulatorCipherSuitesForVersion(ftls.VersionTLS13); got != nil {
@@ -370,10 +400,28 @@ func TestSimulatorNilResultsAndHelpers(t *testing.T) {
 
 	mergeVersionError(errMap, ftls.VersionTLS12, "go-tls", errors.New("boom"))
 	mergeVersionError(errMap, ftls.VersionTLS12, "go-tls", errors.New("boom"))
-	mergeVersionError(errMap, ftls.VersionTLS12, "simulator", errors.New("other"))
+	mergeVersionError(errMap, ftls.VersionTLS12, "raw", errors.New("other"))
 
-	want := "go-tls: boom; simulator: other"
+	want := "go-tls: boom; raw: other"
 	if errMap[ftls.VersionTLS12] != want {
 		t.Fatalf("expected %q, got %q", want, errMap[ftls.VersionTLS12])
 	}
+}
+
+func stubRawProbesError(t *testing.T) {
+	t.Helper()
+
+	old := performRawTLSHandshakeFunc
+	oldSSLv2 := performRawSSLv2HandshakeFunc
+	performRawTLSHandshakeFunc = func(context.Context, time.Duration, string, string, uint16, []uint16, []uint8) (*rawHandshakeResult, error) {
+		return nil, errors.New("raw disabled for this test")
+	}
+	performRawSSLv2HandshakeFunc = func(context.Context, time.Duration, string, string) (*rawSSLv2Result, error) {
+		return nil, errors.New("raw disabled for this test")
+	}
+
+	t.Cleanup(func() {
+		performRawTLSHandshakeFunc = old
+		performRawSSLv2HandshakeFunc = oldSSLv2
+	})
 }

@@ -2,11 +2,14 @@ package clientreneg
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
-	"fmt"
-	"math"
+	"io"
 	"net"
+	"slices"
+	"syscall"
 	"time"
 
 	"github.com/jsandas/starttls-go/starttls"
@@ -17,38 +20,55 @@ const (
 	notVulnerable = "no"
 	vulnerable    = "yes"
 	testFailed    = "error"
+
+	modeNone                    = "none"
+	modeSecureClientInitiated   = "secure_client_initiated"
+	modeInsecureClientInitiated = "insecure_client_initiated"
+
+	defaultCheckTimeout = 15 * time.Second
 )
 
-const (
-	handshakeTypeServerHello = 0x02
-	recordTypeAlert          = 0x15
-)
+type probeOutcome struct {
+	accepted          bool
+	secureReneg       bool
+	renegotiationMode string
+}
 
 // dialContextFunc, startTLSFunc, and probeFunc are package-level for deterministic tests.
 var dialContextFunc = (&net.Dialer{}).DialContext
 var startTLSFunc = starttls.StartTLS
 var probeFunc = probeRenegotiation
 
-// ClientInitiatedRenegotiation checks if a server appears to accept a second
-// ClientHello on the same connection.
+// ClientInitiatedRenegotiation checks whether a TLS 1.0-1.2 server accepts
+// client-initiated renegotiation inside an established encrypted session (CVE-2011-1473).
 type ClientInitiatedRenegotiation struct {
-	Vulnerable string `json:"vulnerable"`
+	Vulnerable          string `json:"vulnerable"`
+	SecureRenegotiation bool   `json:"secureRenegotiation"`
+	RenegotiationMode   string `json:"renegotiationMode,omitempty"`
 }
 
-// Check reports vulnerable when a second ClientHello receives ServerHello
-// response on the same connection.
+// Check completes an initial TLS handshake and attempts an encrypted renegotiation.
 func (c *ClientInitiatedRenegotiation) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
 	defer cancel()
 
-	ok, err := probeFunc(ctx, host, port)
+	return c.CheckContext(ctx, host, port)
+}
+
+// CheckContext executes the client-initiated renegotiation check using ctx.
+func (c *ClientInitiatedRenegotiation) CheckContext(ctx context.Context, host, port string) error {
+	outcome, err := probeFunc(ctx, host, port)
 	if err != nil {
 		c.Vulnerable = testFailed
+		c.SecureRenegotiation = false
+		c.RenegotiationMode = modeNone
 
 		return err
 	}
 
-	if ok {
+	c.SecureRenegotiation = outcome.secureReneg
+	c.RenegotiationMode = outcome.renegotiationMode
+	if outcome.accepted {
 		c.Vulnerable = vulnerable
 	} else {
 		c.Vulnerable = notVulnerable
@@ -57,168 +77,243 @@ func (c *ClientInitiatedRenegotiation) Check(host, port string) error {
 	return nil
 }
 
-func probeRenegotiation(ctx context.Context, host, port string) (bool, error) {
+func probeRenegotiation(ctx context.Context, host, port string) (probeOutcome, error) {
 	target := net.JoinHostPort(host, port)
 	conn, err := dialContextFunc(ctx, "tcp", target)
 	if err != nil {
-		return false, err
+		return probeOutcome{renegotiationMode: modeNone}, err
 	}
-	defer conn.Close()
 
-	err = startTLSFunc(ctx, conn, port)
+	if err = startTLSFunc(ctx, conn, port); err != nil {
+		_ = conn.Close()
+
+		return probeOutcome{renegotiationMode: modeNone}, err
+	}
+
+	var keyLog lockedBuffer
+	tap := &renegTapConn{Conn: conn}
+
+	cfg := &tls.Config{
+		//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS10,
+		MaxVersion:         tls.VersionTLS12,
+		ServerName:         serverNameFromHost(host),
+		CipherSuites:       supportedCipherSuiteIDs(),
+		KeyLogWriter:       &keyLog,
+	}
+
+	tlsConn := tls.Client(tap, cfg)
+	defer tlsConn.Close()
+
+	if err = tlsConn.HandshakeContext(ctx); err != nil {
+		var tlsAlert tls.AlertError
+		if errors.As(err, &tlsAlert) {
+			return probeOutcome{renegotiationMode: modeNone}, nil
+		}
+
+		return probeOutcome{renegotiationMode: modeNone}, err
+	}
+
+	if !tap.gotServerHello || len(tap.clientFinishedBody) == 0 {
+		return probeOutcome{renegotiationMode: modeNone}, errors.New("incomplete handshake capture for renegotiation probe")
+	}
+
+	clientRandom, masterSecret, err := parseKeyLogMasterSecret(keyLog.Bytes())
 	if err != nil {
-		return false, err
+		return probeOutcome{renegotiationMode: modeNone}, err
 	}
 
-	firstHello, err := buildClientHello(host)
+	state := tlsConn.ConnectionState()
+	session, err := newRecordSession(state.Version, state.CipherSuite, masterSecret, clientRandom, tap.serverRandom)
 	if err != nil {
-		return false, err
+		return probeOutcome{renegotiationMode: modeNone}, err
 	}
 
-	secondHello, err := buildClientHello(host)
+	clientVerifyData, err := extractClientVerifyData(session, tap.clientFinishedBody)
 	if err != nil {
-		return false, err
+		return probeOutcome{renegotiationMode: modeNone}, err
 	}
 
-	err = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	session.syncState(tap.clientSeq, tap.serverSeq, tap.clientLastCipherTail, tap.serverLastCipherTail)
+
+	renegHello, err := buildRenegotiationClientHello(host, state.Version, state.CipherSuite, tap.serverSecureRenegotiation, clientVerifyData)
 	if err != nil {
-		return false, err
+		return probeOutcome{renegotiationMode: modeNone}, err
 	}
 
-	_, err = conn.Write(firstHello)
+	encryptedRecord, err := session.encryptRecord(tlsRecordTypeHandshake, renegHello)
 	if err != nil {
-		return false, err
+		return probeOutcome{renegotiationMode: modeNone}, err
 	}
 
-	firstResp, err := readResponse(conn)
+	if err = applyContextDeadline(conn, ctx); err != nil {
+		return probeOutcome{renegotiationMode: modeNone}, err
+	}
+
+	if _, err = conn.Write(encryptedRecord); err != nil {
+		if isClosedConnection(err) {
+			return probeOutcome{secureReneg: tap.serverSecureRenegotiation, renegotiationMode: modeNone}, nil
+		}
+
+		return probeOutcome{renegotiationMode: modeNone}, err
+	}
+
+	accepted, err := readRenegotiationReply(conn, session)
 	if err != nil {
-		return false, err
+		return probeOutcome{renegotiationMode: modeNone}, err
 	}
 
-	if !containsServerHello(firstResp) {
-		return false, nil
+	outcome := probeOutcome{
+		accepted:          accepted,
+		secureReneg:       tap.serverSecureRenegotiation,
+		renegotiationMode: modeNone,
 	}
 
-	_, err = conn.Write(secondHello)
-	if err != nil {
-		return false, nil
+	if accepted {
+		if tap.serverSecureRenegotiation {
+			outcome.renegotiationMode = modeSecureClientInitiated
+		} else {
+			outcome.renegotiationMode = modeInsecureClientInitiated
+		}
 	}
 
-	secondResp, err := readResponse(conn)
-	if err != nil {
-		return false, nil
-	}
-
-	if containsAlert(secondResp) {
-		return false, nil
-	}
-
-	return containsServerHello(secondResp), nil
+	return outcome, nil
 }
 
-func buildClientHello(host string) ([]byte, error) {
+func extractClientVerifyData(session *recordSession, finishedBody []byte) ([]byte, error) {
+	pt, err := session.decryptClientRecordAtSeq(0, tlsRecordTypeHandshake, finishedBody)
+	if err != nil {
+		return nil, err
+	}
+
+	// TLS Finished handshake message: 1-byte type (0x14) + 3-byte length (12) + 12-byte verify_data.
+	if len(pt) < 16 || pt[0] != ftls.TypeFinished {
+		return nil, errors.New("unexpected decrypted client finished message")
+	}
+
+	return append([]byte(nil), pt[4:16]...), nil
+}
+
+func buildRenegotiationClientHello(
+	host string,
+	version, negotiatedSuite uint16,
+	secureReneg bool,
+	clientVerifyData []byte,
+) ([]byte, error) {
+	random := make([]byte, 32)
+	if _, err := rand.Read(random); err != nil {
+		return nil, err
+	}
+
+	ciphers := []uint16{negotiatedSuite}
+	for _, id := range supportedCipherSuiteIDs() {
+		if !slices.Contains(ciphers, id) {
+			ciphers = append(ciphers, id)
+		}
+	}
+
 	msg := &ftls.ClientHelloMsg{
-		Vers:               ftls.VersionTLS12,
-		Random:             fixedRandom,
+		Vers:               version,
+		Random:             random,
 		SessionId:          []byte{},
 		ServerName:         serverNameFromHost(host),
-		CipherSuites:       []uint16{ftls.TLS_RSA_WITH_AES_128_CBC_SHA, ftls.TLS_RSA_WITH_AES_256_CBC_SHA, ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA},
+		CipherSuites:       ciphers,
 		CompressionMethods: []uint8{ftls.CompressionNone},
 		SupportedPoints:    []uint8{ftls.PointFormatUncompressed},
 		SupportedCurves:    []ftls.CurveID{ftls.X25519, ftls.CurveP256, ftls.CurveP384},
-		SupportedSignatureAlgorithms: []ftls.SignatureScheme{
+	}
+
+	if version >= ftls.VersionTLS12 {
+		msg.SupportedSignatureAlgorithms = []ftls.SignatureScheme{
 			ftls.PSSWithSHA256, ftls.ECDSAWithP256AndSHA256, ftls.PKCS1WithSHA256,
 			ftls.PSSWithSHA384, ftls.ECDSAWithP384AndSHA384, ftls.PKCS1WithSHA384,
 			ftls.PSSWithSHA512, ftls.ECDSAWithP521AndSHA512, ftls.PKCS1WithSHA512,
-		},
+			ftls.PKCS1WithSHA1, ftls.ECDSAWithSHA1,
+		}
 	}
 
-	hello, err := msg.MarshalMsg(false)
-	if err != nil {
-		return nil, err
+	if secureReneg {
+		msg.SecureRenegotiationSupported = true
+		msg.SecureRenegotiation = clientVerifyData
 	}
 
-	helloLen := len(hello)
-	if helloLen > math.MaxUint16 {
-		return nil, fmt.Errorf("client hello too large: %d bytes", helloLen)
-	}
-
-	record := make([]byte, 5+helloLen)
-	record[0] = 0x16
-	record[1] = 0x03
-	record[2] = 0x03
-	binary.BigEndian.PutUint16(record[3:5], uint16(helloLen))
-	copy(record[5:], hello)
-
-	return record, nil
+	return msg.MarshalMsg(false)
 }
 
-func readResponse(conn net.Conn) ([]byte, error) {
-	err := conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if err != nil {
-		return nil, err
-	}
+func readRenegotiationReply(conn net.Conn, session *recordSession) (bool, error) {
+	var (
+		header       [5]byte
+		handshakeBuf []byte
+	)
 
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil {
-		if isTimeout(err) {
-			return nil, errors.New("timeout")
+	for {
+		if _, err := io.ReadFull(conn, header[:]); err != nil {
+			if isClosedConnection(err) || isTimeout(err) {
+				return false, nil
+			}
+
+			return false, err
 		}
 
-		return nil, err
-	}
+		recType := header[0]
+		length := int(binary.BigEndian.Uint16(header[3:5]))
+		body := make([]byte, length)
 
-	return append([]byte(nil), buf[:n]...), nil
+		if _, err := io.ReadFull(conn, body); err != nil {
+			if isClosedConnection(err) || isTimeout(err) {
+				return false, nil
+			}
+
+			return false, err
+		}
+
+		plaintext, err := session.decryptServerRecord(recType, body)
+		if err != nil {
+			return false, err
+		}
+
+		switch recType {
+		case tlsRecordTypeAlert:
+			return false, nil
+		case tlsRecordTypeHandshake:
+			handshakeBuf = append(handshakeBuf, plaintext...)
+			for len(handshakeBuf) >= 4 {
+				msgType := handshakeBuf[0]
+				msgLen := int(handshakeBuf[1])<<16 | int(handshakeBuf[2])<<8 | int(handshakeBuf[3])
+				if 4+msgLen > len(handshakeBuf) {
+					break
+				}
+
+				if msgType == ftls.TypeServerHello {
+					return true, nil
+				}
+
+				handshakeBuf = handshakeBuf[4+msgLen:]
+			}
+		}
+	}
 }
 
-func containsServerHello(data []byte) bool {
-	i := 0
-	for i+5 <= len(data) {
-		recordType := data[i]
-		length := int(data[i+3])<<8 | int(data[i+4])
-		if i+5+length > len(data) {
-			break
-		}
-
-		payload := data[i+5 : i+5+length]
-		if recordType == 0x16 && len(payload) >= 1 && payload[0] == handshakeTypeServerHello {
-			return true
-		}
-
-		i += 5 + length
+func applyContextDeadline(conn net.Conn, ctx context.Context) error {
+	if deadline, ok := ctx.Deadline(); ok {
+		return conn.SetDeadline(deadline)
 	}
 
-	return false
+	return nil
 }
 
-func containsAlert(data []byte) bool {
-	i := 0
-	for i+5 <= len(data) {
-		recordType := data[i]
-		length := int(data[i+3])<<8 | int(data[i+4])
-		if i+5+length > len(data) {
-			break
-		}
-
-		if recordType == recordTypeAlert {
-			return true
-		}
-
-		i += 5 + length
-	}
-
-	return false
+func isClosedConnection(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE)
 }
 
 func isTimeout(err error) bool {
 	var netErr net.Error
 
-	if errors.As(err, &netErr) {
-		return netErr.Timeout()
-	}
-
-	return false
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func serverNameFromHost(host string) string {
@@ -227,11 +322,4 @@ func serverNameFromHost(host string) string {
 	}
 
 	return host
-}
-
-var fixedRandom = []byte{
-	0x6a, 0x5d, 0x41, 0x1e, 0xb3, 0x8c, 0x20, 0x97,
-	0xff, 0x11, 0x4a, 0x73, 0xc0, 0x29, 0x5e, 0xaa,
-	0x88, 0x1f, 0x64, 0xd2, 0x3c, 0x70, 0x05, 0x9b,
-	0x4e, 0xbb, 0x12, 0x98, 0x2d, 0xf3, 0x67, 0x0c,
 }

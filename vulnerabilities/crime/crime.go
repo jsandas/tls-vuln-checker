@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -14,21 +15,28 @@ const (
 	notVulnerable = "no"
 	vulnerable    = "yes"
 	testFailed    = "error"
+
+	defaultCheckTimeout = 15 * time.Second
 )
 
 // profileBuilderFunc is package-level for deterministic tests.
 var profileBuilderFunc = buildProfile
 
-// CRIME checks for TLS-level compression support.
+// CRIME checks for TLS-level compression support (CVE-2012-4929).
 type CRIME struct {
 	Vulnerable string `json:"vulnerable"`
 }
 
 // Check reports vulnerable when TLS compression is negotiated during probing.
 func (c *CRIME) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
 	defer cancel()
 
+	return c.CheckContext(ctx, host, port)
+}
+
+// CheckContext reports vulnerable for TLS compression support using ctx.
+func (c *CRIME) CheckContext(ctx context.Context, host, port string) error {
 	profile, err := profileBuilderFunc(ctx, host, port)
 	if err != nil {
 		c.Vulnerable = testFailed
@@ -36,6 +44,11 @@ func (c *CRIME) Check(host, port string) error {
 		return err
 	}
 
+	return c.CheckWithProfile(profile)
+}
+
+// CheckWithProfile evaluates an already-collected TLS profile for CRIME exposure.
+func (c *CRIME) CheckWithProfile(profile *tlsprofile.Profile) error {
 	if profile.CompressionSupported {
 		c.Vulnerable = vulnerable
 

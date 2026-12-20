@@ -58,6 +58,17 @@ func TestSupportDrivenChecks(t *testing.T) {
 			expected: "yes",
 		},
 		{
+			name:     "drown_patched_endpoint",
+			endpoint: endpointCase{name: "patched_openssl_tls12_tls13", host: "127.0.0.1", port: "443"},
+			run: func(host, port string) (string, error) {
+				var check drown.DROWN
+				err := check.Check(host, port)
+
+				return check.Vulnerable, err
+			},
+			expected: "no",
+		},
+		{
 			name:     "drown_sslv2_endpoint",
 			endpoint: endpointCase{name: "vulnerable_openssl_sslv2_tls12", host: "127.0.0.1", port: "5443"},
 			run: func(host, port string) (string, error) {
@@ -221,6 +232,17 @@ func TestActiveChecksCoverage(t *testing.T) {
 			expected: "no",
 		},
 		{
+			name:     "robot_on_patched_endpoint",
+			endpoint: endpointCase{name: "patched", host: "127.0.0.1", port: "443"},
+			run: func(host, port string) (string, error) {
+				var check robot.ROBOT
+				err := check.Check(host, port)
+
+				return check.Vulnerable, err
+			},
+			expected: "no",
+		},
+		{
 			name:     "robot_on_legacy_rsa_endpoint",
 			endpoint: endpointCase{name: "legacy_rsa", host: "127.0.0.1", port: "3443"},
 			run: func(host, port string) (string, error) {
@@ -255,6 +277,202 @@ func TestActiveChecksCoverage(t *testing.T) {
 			}
 
 			assertVuln(t, tc.name, got, tc.expected)
+		})
+	}
+}
+
+func TestPostfixSTARTTLSChecks(t *testing.T) {
+	endpoints := []struct {
+		port        string
+		expectFREAK string
+		drownSignal string
+	}{
+		// Port 25 uses opportunistic TLS (smtpd_tls_ciphers=export); OpenSSL 1.0.1f in
+		// this image is built with no-ssl2, so DROWN is "no" with export_cipher_risk.
+		{port: "25", expectFREAK: "yes", drownSignal: "export_cipher_risk"},
+		// Port 587 (submission) sets smtpd_tls_security_level=encrypt, which applies
+		// smtpd_tls_mandatory_ciphers=medium (disabling export suites).
+		{port: "587", expectFREAK: "no", drownSignal: "none"},
+	}
+
+	for _, ep := range endpoints {
+		ep := ep
+		t.Run("smtp_port_"+ep.port, func(t *testing.T) {
+			host := "127.0.0.1"
+			port := ep.port
+			waitForTCP(t, host, port)
+
+			cases := []struct {
+				name     string
+				run      func(host, port string) (string, error)
+				expected string
+			}{
+				{
+					name: "drown",
+					run: func(h, p string) (string, error) {
+						var c drown.DROWN
+						err := c.Check(h, p)
+						if err == nil && c.Signal != ep.drownSignal {
+							t.Errorf("drown port %s signal=%s, want %s", p, c.Signal, ep.drownSignal)
+						}
+
+						return c.Vulnerable, err
+					},
+					expected: "no",
+				},
+				{
+					name: "poodlessl",
+					run: func(h, p string) (string, error) {
+						var c poodlessl.POODLESSL
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "yes",
+				},
+				{
+					name: "beast",
+					run: func(h, p string) (string, error) {
+						var c beast.BEAST
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "yes",
+				},
+				{
+					name: "rc4",
+					run: func(h, p string) (string, error) {
+						var c rc4.RC4
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "yes",
+				},
+				{
+					name: "crime",
+					run: func(h, p string) (string, error) {
+						var c crime.CRIME
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "no",
+				},
+				{
+					name: "freak",
+					run: func(h, p string) (string, error) {
+						var c freak.FREAK
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: ep.expectFREAK,
+				},
+				{
+					name: "logjam",
+					run: func(h, p string) (string, error) {
+						var c logjam.LOGJAM
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "yes",
+				},
+				{
+					name: "poodletls",
+					run: func(h, p string) (string, error) {
+						var c poodletls.POODLETLS
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "no",
+				},
+				{
+					name: "zombiepoodle",
+					run: func(h, p string) (string, error) {
+						var c zombiepoodle.ZombiePOODLE
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "no",
+				},
+				{
+					name: "goldendoodle",
+					run: func(h, p string) (string, error) {
+						var c goldendoodle.GOLDENDOODLE
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "no",
+				},
+				{
+					name: "sleepingpoodle",
+					run: func(h, p string) (string, error) {
+						var c sleepingpoodle.SleepingPOODLE
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "no",
+				},
+				{
+					name: "ticketbleed",
+					run: func(h, p string) (string, error) {
+						var c ticketbleed.Ticketbleed
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "no",
+				},
+				{
+					name: "clientreneg",
+					run: func(h, p string) (string, error) {
+						var c clientreneg.ClientInitiatedRenegotiation
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "yes",
+				},
+				{
+					name: "robot",
+					run: func(h, p string) (string, error) {
+						var c robot.ROBOT
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "no",
+				},
+				{
+					name: "opossum",
+					run: func(h, p string) (string, error) {
+						var c opossum.Opossum
+						err := c.Check(h, p)
+
+						return c.Vulnerable, err
+					},
+					expected: "no",
+				},
+			}
+
+			for _, tc := range cases {
+				tc := tc
+				t.Run(tc.name, func(t *testing.T) {
+					got, err := tc.run(host, port)
+					if err != nil {
+						t.Fatalf("%s on port %s failed: %v", tc.name, port, err)
+					}
+
+					assertVuln(t, tc.name+"_port_"+port, got, tc.expected)
+				})
+			}
 		})
 	}
 }
