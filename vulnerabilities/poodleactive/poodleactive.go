@@ -19,7 +19,8 @@ const (
 	readProbeTimeout    = 1 * time.Second
 )
 
-// startTLSFunc is package-level so it can be replaced in tests.
+// dialContextFunc and startTLSFunc are package-level so they can be replaced in tests.
+var dialContextFunc = (&net.Dialer{}).DialContext
 var startTLSFunc = starttls.StartTLS
 
 type mutationKind int
@@ -58,9 +59,8 @@ func runMalformedRecordProbe(host, port string, mutation mutationKind) (Behavior
 	defer cancel()
 
 	target := net.JoinHostPort(host, port)
-	dialer := &net.Dialer{}
 
-	rawConn, err := dialer.DialContext(ctx, "tcp", target)
+	rawConn, err := dialContextFunc(ctx, "tcp", target)
 	if err != nil {
 		return Behavior{}, err
 	}
