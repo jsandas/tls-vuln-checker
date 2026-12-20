@@ -16,9 +16,11 @@ const (
 )
 
 var legacyCBCSuites = map[uint16]struct{}{
-	ftls.TLS_RSA_EXPORT_WITH_DES40_CBC_SHA: {},
-	ftls.TLS_RSA_WITH_DES_CBC_SHA:          {},
-	ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA:     {},
+	ftls.TLS_RSA_EXPORT_WITH_DES40_CBC_SHA:   {},
+	ftls.TLS_RSA_WITH_DES_CBC_SHA:            {},
+	ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA:       {},
+	ftls.TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA:   {},
+	ftls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA: {},
 }
 
 // profileBuilderFunc is package-level for deterministic tests.

@@ -2,7 +2,6 @@ package beast
 
 import (
 	"context"
-	"crypto/tls"
 	"strings"
 	"time"
 
@@ -36,13 +35,13 @@ func (b *BEAST) Check(host, port string) error {
 		return err
 	}
 
-	if !profile.SupportsVersion(tls.VersionTLS10) {
+	if !profile.SupportsVersion(ftls.VersionTLS10) {
 		b.Vulnerable = notVulnerable
 
 		return nil
 	}
 
-	suites := profile.CipherSuitesForVersion(tls.VersionTLS10)
+	suites := profile.CipherSuitesForVersion(ftls.VersionTLS10)
 	for _, suite := range suites {
 		if isCBCSuite(suite) {
 			b.Vulnerable = vulnerable
