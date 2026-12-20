@@ -8,27 +8,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/big"
 	"net"
-	"syscall"
 	"time"
 
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
-)
 
-const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-)
-
-const (
-	recordTypeChangeCipherSpec uint8 = 0x14
-	recordTypeAlert            uint8 = 0x15
-	recordTypeHandshake        uint8 = 0x16
+	"github.com/jsandas/tls-vuln-checker/internal/result"
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 )
 
 const (
@@ -74,14 +63,37 @@ var staticRSACipherSuites = []uint16{
 	ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
 }
 
-// dialContextFunc, startTLSFunc, and probeVectorFunc are package-level for deterministic tests.
-var dialContextFunc = (&net.Dialer{}).DialContext
-var startTLSFunc = starttls.StartTLS
-var probeVectorFunc = probeVectorSignature
-
 // ROBOT checks for Bleichenbacher RSA PKCS#1 v1.5 oracle differences (CVE-2017-13099).
 type ROBOT struct {
-	Vulnerable string `json:"vulnerable"`
+	Vulnerable  string                                                               `json:"vulnerable"`
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
+	StartTLS    func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
+
+	probeVector func(ctx context.Context, host, port string, vector probeVector) (string, error)
+}
+
+func (r *ROBOT) dialFunc() func(context.Context, string, string) (net.Conn, error) {
+	if r != nil && r.DialContext != nil {
+		return r.DialContext
+	}
+
+	return (&net.Dialer{}).DialContext
+}
+
+func (r *ROBOT) startTLSFunc() func(context.Context, net.Conn, string) error {
+	if r != nil && r.StartTLS != nil {
+		return r.StartTLS
+	}
+
+	return starttls.StartTLS
+}
+
+func (r *ROBOT) probeVectorFn() func(context.Context, string, string, probeVector) (string, error) {
+	if r != nil && r.probeVector != nil {
+		return r.probeVector
+	}
+
+	return r.probeVectorSignature
 }
 
 // Check executes the ROBOT probe set and compares server responses across
@@ -95,15 +107,16 @@ func (r *ROBOT) Check(host, port string) error {
 
 // CheckContext executes the ROBOT check using ctx for cancellation and deadlines.
 func (r *ROBOT) CheckContext(ctx context.Context, host, port string) error {
-	validSig, err := probeVectorFunc(ctx, host, port, vectorValid)
+	probeFn := r.probeVectorFn()
+	validSig, err := probeFn(ctx, host, port, vectorValid)
 	if err != nil {
 		if errors.Is(err, errRSANotSupported) {
-			r.Vulnerable = notVulnerable
+			r.Vulnerable = result.NotVulnerable
 
 			return nil
 		}
 
-		r.Vulnerable = testFailed
+		r.Vulnerable = result.Error
 
 		return err
 	}
@@ -112,15 +125,15 @@ func (r *ROBOT) CheckContext(ctx context.Context, host, port string) error {
 	sigs[vectorValid] = validSig
 
 	for _, vec := range allMalformedVectors {
-		sig, probeErr := probeVectorFunc(ctx, host, port, vec)
+		sig, probeErr := probeFn(ctx, host, port, vec)
 		if probeErr != nil {
 			if errors.Is(probeErr, errRSANotSupported) {
-				r.Vulnerable = notVulnerable
+				r.Vulnerable = result.NotVulnerable
 
 				return nil
 			}
 
-			r.Vulnerable = testFailed
+			r.Vulnerable = result.Error
 
 			return probeErr
 		}
@@ -130,30 +143,30 @@ func (r *ROBOT) CheckContext(ctx context.Context, host, port string) error {
 
 	vecA, vecB, differs := findDifferingPair(sigs)
 	if !differs {
-		r.Vulnerable = notVulnerable
+		r.Vulnerable = result.NotVulnerable
 
 		return nil
 	}
 
 	// Confirm the observed difference once to guard against transient network noise.
-	confirmA, err := probeVectorFunc(ctx, host, port, vecA)
+	confirmA, err := probeFn(ctx, host, port, vecA)
 	if err != nil {
-		r.Vulnerable = testFailed
+		r.Vulnerable = result.Error
 
 		return err
 	}
 
-	confirmB, err := probeVectorFunc(ctx, host, port, vecB)
+	confirmB, err := probeFn(ctx, host, port, vecB)
 	if err != nil {
-		r.Vulnerable = testFailed
+		r.Vulnerable = result.Error
 
 		return err
 	}
 
 	if confirmA != confirmB {
-		r.Vulnerable = vulnerable
+		r.Vulnerable = result.Vulnerable
 	} else {
-		r.Vulnerable = notVulnerable
+		r.Vulnerable = result.NotVulnerable
 	}
 
 	return nil
@@ -185,8 +198,8 @@ type serverHandshakeInfo struct {
 	certMsg     []byte
 }
 
-func probeVectorSignature(ctx context.Context, host, port string, vector probeVector) (string, error) {
-	conn, info, err := openAndReadServerHandshake(ctx, host, port)
+func (r *ROBOT) probeVectorSignature(ctx context.Context, host, port string, vector probeVector) (string, error) {
+	conn, info, err := r.openAndReadServerHandshake(ctx, host, port)
 	if err != nil {
 		return "", err
 	}
@@ -202,33 +215,33 @@ func probeVectorSignature(ctx context.Context, host, port string, vector probeVe
 		return "", err
 	}
 
-	if err = applyContextDeadline(conn, ctx, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
 		return "", err
 	}
 
 	if _, err = conn.Write(flight); err != nil {
-		if isClosedConnection(err) {
+		if tlsutil.IsConnectionClosed(err) {
 			return "closed", nil
 		}
 
 		return "", err
 	}
 
-	if err = applyContextDeadline(conn, ctx, defaultReadTimeout); err != nil {
+	if err = tlsutil.ApplyDeadline(conn, ctx, defaultReadTimeout); err != nil {
 		return "", err
 	}
 
 	return readBehaviorSignature(conn)
 }
 
-func openAndReadServerHandshake(ctx context.Context, host, port string) (net.Conn, *serverHandshakeInfo, error) {
+func (r *ROBOT) openAndReadServerHandshake(ctx context.Context, host, port string) (net.Conn, *serverHandshakeInfo, error) {
 	target := net.JoinHostPort(host, port)
-	conn, err := dialContextFunc(ctx, "tcp", target)
+	conn, err := r.dialFunc()(ctx, "tcp", target)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	if err = startTLSFunc(ctx, conn, port); err != nil {
+	if err = r.startTLSFunc()(ctx, conn, port); err != nil {
 		_ = conn.Close()
 
 		return nil, nil, err
@@ -241,7 +254,7 @@ func openAndReadServerHandshake(ctx context.Context, host, port string) (net.Con
 		return nil, nil, err
 	}
 
-	if err = applyContextDeadline(conn, ctx, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
 		_ = conn.Close()
 
 		return nil, nil, err
@@ -274,20 +287,20 @@ func waitForServerHandshake(ctx context.Context, conn net.Conn) (*serverHandshak
 	)
 
 	for !serverDone {
-		if err := applyContextDeadline(conn, ctx, 2*time.Second); err != nil {
+		if err := tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
 			return nil, err
 		}
 
-		recordType, body, err := readTLSRecord(conn)
+		recordType, _, body, err := tlsutil.ReadTLSRecord(conn)
 		if err != nil {
 			return nil, err
 		}
 
-		if recordType == recordTypeAlert {
+		if recordType == tlsutil.RecordTypeAlert {
 			return nil, errRSANotSupported
 		}
 
-		if recordType != recordTypeHandshake {
+		if recordType != tlsutil.RecordTypeHandshake {
 			continue
 		}
 
@@ -370,7 +383,7 @@ func buildKeyExchangeFlight(pub *rsa.PublicKey, version, cipherSuite uint16, vec
 	}
 
 	ccs := []byte{
-		recordTypeChangeCipherSpec,
+		tlsutil.RecordTypeChangeCipherSpec,
 		byte(version >> 8),
 		byte(version & 0xff),
 		0x00, 0x01,
@@ -383,11 +396,10 @@ func buildKeyExchangeFlight(pub *rsa.PublicKey, version, cipherSuite uint16, vec
 		return nil, err
 	}
 
-	finRecord := make([]byte, 5+len(dummyFin))
-	finRecord[0] = recordTypeHandshake
-	binary.BigEndian.PutUint16(finRecord[1:3], version)
-	binary.BigEndian.PutUint16(finRecord[3:5], uint16(len(dummyFin))) // #nosec G115 -- finLen <= 80.
-	copy(finRecord[5:], dummyFin)
+	finRecord, err := tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, version, dummyFin)
+	if err != nil {
+		return nil, err
+	}
 
 	flight := make([]byte, 0, len(cke)+len(ccs)+len(finRecord))
 	flight = append(flight, cke...)
@@ -455,13 +467,7 @@ func buildClientKeyExchange(pub *rsa.PublicKey, version uint16, vector probeVect
 	copy(handshake[1:4], bodyLenBuf[1:4])
 	copy(handshake[4:], body)
 
-	record := make([]byte, 5+len(handshake))
-	record[0] = recordTypeHandshake
-	binary.BigEndian.PutUint16(record[1:3], version)
-	binary.BigEndian.PutUint16(record[3:5], uint16(len(handshake))) // #nosec G115 -- handshake <= 65535.
-	copy(record[5:], handshake)
-
-	return record, nil
+	return tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, version, handshake)
 }
 
 func buildPKCS1PaddedBlock(k int, version uint16, vector probeVector) ([]byte, error) {
@@ -580,7 +586,7 @@ func buildClientHello(host string) ([]byte, error) {
 		Vers:               ftls.VersionTLS12,
 		Random:             random,
 		SessionId:          []byte{},
-		ServerName:         serverNameFromHost(host),
+		ServerName:         tlsutil.ServerNameFromHost(host),
 		CipherSuites:       staticRSACipherSuites,
 		CompressionMethods: []uint8{ftls.CompressionNone},
 		SupportedSignatureAlgorithms: []ftls.SignatureScheme{
@@ -596,77 +602,26 @@ func buildClientHello(host string) ([]byte, error) {
 		return nil, err
 	}
 
-	if len(hello) > math.MaxUint16 {
-		return nil, fmt.Errorf("client hello too large: %d bytes", len(hello))
-	}
-
-	record := make([]byte, 5+len(hello))
-	record[0] = recordTypeHandshake
-	binary.BigEndian.PutUint16(record[1:3], ftls.VersionTLS12)
-	binary.BigEndian.PutUint16(record[3:5], uint16(len(hello))) // #nosec G115 -- checked against math.MaxUint16.
-	copy(record[5:], hello)
-
-	return record, nil
-}
-
-func readTLSRecord(r io.Reader) (uint8, []byte, error) {
-	var header [5]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return 0, nil, err
-	}
-
-	length := int(binary.BigEndian.Uint16(header[3:5]))
-	body := make([]byte, length)
-
-	if _, err := io.ReadFull(r, body); err != nil {
-		return 0, nil, err
-	}
-
-	return header[0], body, nil
+	return tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, ftls.VersionTLS12, hello)
 }
 
 func readBehaviorSignature(conn net.Conn) (string, error) {
-	recordType, body, err := readTLSRecord(conn)
+	recordType, _, body, err := tlsutil.ReadTLSRecord(conn)
 	if err != nil {
-		if isClosedConnection(err) {
+		if tlsutil.IsConnectionClosed(err) {
 			return "closed", nil
 		}
 
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
+		if tlsutil.IsTimeoutError(err) {
 			return "timeout", nil
 		}
 
 		return "", err
 	}
 
-	if recordType == recordTypeAlert && len(body) >= 2 {
+	if recordType == tlsutil.RecordTypeAlert && len(body) >= 2 {
 		return fmt.Sprintf("alert:%d:%d", body[0], body[1]), nil
 	}
 
 	return fmt.Sprintf("record:%d", recordType), nil
-}
-
-func applyContextDeadline(conn net.Conn, ctx context.Context, fallback time.Duration) error {
-	deadline := time.Now().Add(fallback)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-
-	return conn.SetDeadline(deadline)
-}
-
-func isClosedConnection(err error) bool {
-	return errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.EPIPE)
-}
-
-func serverNameFromHost(host string) string {
-	if ip := net.ParseIP(host); ip != nil {
-		return ""
-	}
-
-	return host
 }

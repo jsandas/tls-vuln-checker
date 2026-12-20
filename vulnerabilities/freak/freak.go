@@ -6,16 +6,11 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/internal/result"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
-const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-
-	defaultCheckTimeout = 15 * time.Second
-)
+const defaultCheckTimeout = 15 * time.Second
 
 var exportRSASuites = []uint16{
 	ftls.TLS_RSA_EXPORT_WITH_RC4_40_MD5,
@@ -27,12 +22,18 @@ var exportRSASuites = []uint16{
 	ftls.TLS_RSA_EXPORT1024_WITH_RC4_56_SHA,
 }
 
-// profileBuilderFunc is package-level for deterministic tests.
-var profileBuilderFunc = buildProfile
-
 // FREAK checks for export RSA cipher support signals (CVE-2015-0204).
 type FREAK struct {
-	Vulnerable string `json:"vulnerable"`
+	Vulnerable     string                 `json:"vulnerable"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+}
+
+func (f *FREAK) profileBuilder() tlsprofile.BuilderFunc {
+	if f != nil && f.ProfileBuilder != nil {
+		return f.ProfileBuilder
+	}
+
+	return tlsprofile.Build
 }
 
 // Check reports vulnerable when export RSA suites are supported.
@@ -45,9 +46,9 @@ func (f *FREAK) Check(host, port string) error {
 
 // CheckContext reports vulnerable for export RSA suite support using ctx.
 func (f *FREAK) CheckContext(ctx context.Context, host, port string) error {
-	profile, err := profileBuilderFunc(ctx, host, port)
+	profile, err := f.profileBuilder()(ctx, host, port)
 	if err != nil {
-		f.Vulnerable = testFailed
+		f.Vulnerable = result.Error
 
 		return err
 	}
@@ -59,19 +60,13 @@ func (f *FREAK) CheckContext(ctx context.Context, host, port string) error {
 func (f *FREAK) CheckWithProfile(profile *tlsprofile.Profile) error {
 	for _, suite := range exportRSASuites {
 		if profile.SupportsCipherSuite(suite) {
-			f.Vulnerable = vulnerable
+			f.Vulnerable = result.Vulnerable
 
 			return nil
 		}
 	}
 
-	f.Vulnerable = notVulnerable
+	f.Vulnerable = result.NotVulnerable
 
 	return nil
-}
-
-func buildProfile(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
-	profiler := tlsprofile.NewProfiler()
-
-	return profiler.Build(ctx, host, port)
 }

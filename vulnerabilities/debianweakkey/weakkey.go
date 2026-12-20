@@ -8,6 +8,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/jsandas/tls-vuln-checker/internal/result"
 )
 
 var commonKeySizes = []int{512, 1024, 2048, 4096}
@@ -22,12 +24,7 @@ var commonKeySizes = []int{512, 1024, 2048, 4096}
 	value of blpath
 */
 
-const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	uncommonKey   = "uncommonKey"
-	testFailed    = "error"
-)
+const uncommonKey = "uncommonKey"
 
 type DebianWeakKey struct {
 	Vulnerable string `json:"vulnerable"`
@@ -35,7 +32,7 @@ type DebianWeakKey struct {
 
 // WeakKey detects if key was generated with weak Debian openssl.
 func (w *DebianWeakKey) Check(keysize int, modulus string) error {
-	w.Vulnerable = notVulnerable
+	w.Vulnerable = result.NotVulnerable
 
 	// only test if common keysize
 	var found bool
@@ -75,7 +72,7 @@ func (w *DebianWeakKey) Check(keysize int, modulus string) error {
 
 	f, err := fsys.Open("blacklist.RSA-" + ks)
 	if err != nil {
-		w.Vulnerable = testFailed
+		w.Vulnerable = result.Error
 		return err
 	}
 	defer f.Close()
@@ -89,14 +86,14 @@ func (w *DebianWeakKey) Check(keysize int, modulus string) error {
 
 	for scanner.Scan() {
 		if scanner.Text() == target {
-			w.Vulnerable = vulnerable
+			w.Vulnerable = result.Vulnerable
 			return nil
 		}
 	}
 
 	err = scanner.Err()
 	if err != nil {
-		w.Vulnerable = testFailed
+		w.Vulnerable = result.Error
 		return err
 	}
 

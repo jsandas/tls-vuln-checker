@@ -1,7 +1,6 @@
 package clientreneg
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/des" //gosec:disable G502 -- 3DES is intentionally required to probe legacy TLS 1.0-1.2 renegotiation.
@@ -13,14 +12,11 @@ import (
 	"crypto/sha512"
 	"crypto/tls"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"math"
 	"net"
-	"strings"
-	"sync"
 
 	"golang.org/x/crypto/chacha20poly1305"
 
@@ -97,49 +93,6 @@ func lookupSuiteSpec(id uint16) (suiteSpec, bool) {
 	}
 
 	return suiteSpec{}, false
-}
-
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) Bytes() []byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return append([]byte(nil), b.buf.Bytes()...)
-}
-
-func parseKeyLogMasterSecret(logData []byte) ([]byte, []byte, error) {
-	lines := strings.Split(string(logData), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		fields := strings.Fields(strings.TrimSpace(lines[i]))
-		if len(fields) != 3 || fields[0] != "CLIENT_RANDOM" {
-			continue
-		}
-
-		clientRandom, err := hex.DecodeString(fields[1])
-		if err != nil || len(clientRandom) != 32 {
-			continue
-		}
-
-		masterSecret, err := hex.DecodeString(fields[2])
-		if err != nil || len(masterSecret) != 48 {
-			continue
-		}
-
-		return clientRandom, masterSecret, nil
-	}
-
-	return nil, nil, errors.New("master secret not found in key log")
 }
 
 func pHash(result, secret, seed []byte, h func() hash.Hash) {

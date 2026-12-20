@@ -1,100 +1,20 @@
 package tlsprofile
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
+	"github.com/jsandas/tls-vuln-checker/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 )
-
-type timeoutErr struct{}
-
-func (timeoutErr) Error() string   { return "i/o timeout" }
-func (timeoutErr) Timeout() bool   { return true }
-func (timeoutErr) Temporary() bool { return false }
-
-type nonTimeoutNetErr struct{}
-
-func (nonTimeoutNetErr) Error() string   { return "non-timeout network error" }
-func (nonTimeoutNetErr) Timeout() bool   { return false }
-func (nonTimeoutNetErr) Temporary() bool { return false }
-
-type dummyAddr string
-
-func (d dummyAddr) Network() string { return "pipe" }
-func (d dummyAddr) String() string  { return string(d) }
-
-type readChunk struct {
-	data []byte
-	err  error
-}
-
-type stubConn struct {
-	chunks           []readChunk
-	idx              int
-	writeErr         error
-	setWriteDeadline error
-	setReadDeadline  error
-	readBuf          bytes.Buffer
-}
-
-func (c *stubConn) Read(p []byte) (int, error) {
-	if c.readBuf.Len() > 0 {
-		return c.readBuf.Read(p)
-	}
-
-	if c.idx >= len(c.chunks) {
-		return 0, io.EOF
-	}
-
-	chunk := c.chunks[c.idx]
-	c.idx++
-	if len(chunk.data) > 0 {
-		c.readBuf.Write(chunk.data)
-		n, _ := c.readBuf.Read(p)
-		if c.readBuf.Len() == 0 {
-			return n, chunk.err
-		}
-
-		return n, nil
-	}
-
-	return 0, chunk.err
-}
-
-func (c *stubConn) Write(p []byte) (int, error) {
-	if c.writeErr != nil {
-		return 0, c.writeErr
-	}
-
-	return len(p), nil
-}
-
-func (c *stubConn) Close() error                     { return nil }
-func (c *stubConn) LocalAddr() net.Addr              { return dummyAddr("local") }
-func (c *stubConn) RemoteAddr() net.Addr             { return dummyAddr("remote") }
-func (c *stubConn) SetDeadline(time.Time) error      { return nil }
-func (c *stubConn) SetReadDeadline(time.Time) error  { return c.setReadDeadline }
-func (c *stubConn) SetWriteDeadline(time.Time) error { return c.setWriteDeadline }
-
-func stubNoopStartTLS(t *testing.T) {
-	t.Helper()
-
-	old := startTLSFunc
-	startTLSFunc = func(context.Context, net.Conn, string) error {
-		return nil
-	}
-	t.Cleanup(func() { startTLSFunc = old })
-}
 
 func buildServerHelloRecord(t *testing.T, suite uint16, compressionMethod uint8) []byte {
 	t.Helper()
@@ -111,18 +31,18 @@ func buildServerHelloRecord(t *testing.T, suite uint16, compressionMethod uint8)
 		t.Fatalf("failed to marshal ServerHello: %v", err)
 	}
 
-	rec, err := createTLSRecordForVersion(msg, ftls.VersionTLS12)
-	if err != nil {
-		t.Fatalf("failed to wrap ServerHello record: %v", err)
-	}
-
-	return rec
+	return testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, msg)
 }
 
 func TestProbeCompressionSupport(t *testing.T) {
+	t.Parallel()
+
 	t.Run("skips SSLv2 and TLS 1.3", func(t *testing.T) {
+		t.Parallel()
+
+		p := NewProfiler()
 		for _, ver := range []uint16{ftls.VersionSSL20, ftls.VersionTLS13} {
-			got, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ver)
+			got, err := p.probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ver)
 			if err != nil {
 				t.Fatalf("unexpected error for version 0x%04x: %v", ver, err)
 			}
@@ -134,16 +54,17 @@ func TestProbeCompressionSupport(t *testing.T) {
 	})
 
 	t.Run("compression negotiated", func(t *testing.T) {
-		stubNoopStartTLS(t)
+		t.Parallel()
 
 		rec := buildServerHelloRecord(t, ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ftls.CompressionDeflate)
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{chunks: []readChunk{{data: rec, err: io.EOF}}}, nil
+		p := &Profiler{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{Chunks: []testutil.ReadChunk{{Data: rec, Err: io.EOF}}}, nil
+			},
 		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
 
-		got, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12)
+		got, err := p.probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -154,16 +75,17 @@ func TestProbeCompressionSupport(t *testing.T) {
 	})
 
 	t.Run("null compression negotiated", func(t *testing.T) {
-		stubNoopStartTLS(t)
+		t.Parallel()
 
 		rec := buildServerHelloRecord(t, ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ftls.CompressionNone)
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{chunks: []readChunk{{data: rec, err: io.EOF}}}, nil
+		p := &Profiler{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{Chunks: []testutil.ReadChunk{{Data: rec, Err: io.EOF}}}, nil
+			},
 		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
 
-		got, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12)
+		got, err := p.probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -174,16 +96,17 @@ func TestProbeCompressionSupport(t *testing.T) {
 	})
 
 	t.Run("alert returns tlsAlertError", func(t *testing.T) {
-		stubNoopStartTLS(t)
+		t.Parallel()
 
 		alert := []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}
-		oldDial := dialContextFunc
-		dialContextFunc = func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{chunks: []readChunk{{data: alert, err: io.EOF}}}, nil
+		p := &Profiler{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{Chunks: []testutil.ReadChunk{{Data: alert, Err: io.EOF}}}, nil
+			},
 		}
-		t.Cleanup(func() { dialContextFunc = oldDial })
 
-		_, err := probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12)
+		_, err := p.probeCompressionSupport(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12)
 		if err == nil || !isProtocolResponseError(err) {
 			t.Fatalf("expected tlsAlertError, got %v", err)
 		}
@@ -191,6 +114,8 @@ func TestProbeCompressionSupport(t *testing.T) {
 }
 
 func TestBuildCompressionClientHelloVersionAndOrder(t *testing.T) {
+	t.Parallel()
+
 	if compressionProbeMethods[0] != ftls.CompressionDeflate {
 		t.Fatalf("expected DEFLATE offered before Null, got %v", compressionProbeMethods)
 	}
@@ -224,6 +149,8 @@ func TestBuildCompressionClientHelloVersionAndOrder(t *testing.T) {
 }
 
 func TestParseDHPrimeBits(t *testing.T) {
+	t.Parallel()
+
 	p512 := make([]byte, 64)
 	p512[0] = 0x80
 	ske := make([]byte, 2+len(p512)+4)
@@ -240,6 +167,8 @@ func TestParseDHPrimeBits(t *testing.T) {
 }
 
 func TestReadRawHandshakeResponseExtractsDHPrimeBits(t *testing.T) {
+	t.Parallel()
+
 	sh := &ftls.ServerHelloMsg{
 		Vers:              ftls.VersionTLS12,
 		Random:            make([]byte, 32),
@@ -264,17 +193,10 @@ func TestReadRawHandshakeResponseExtractsDHPrimeBits(t *testing.T) {
 	doneMsg := []byte{ftls.TypeServerHelloDone, 0x00, 0x00, 0x00}
 	combined := append(append(shBytes, skeMsg...), doneMsg...)
 
-	rec1, err := createTLSRecordForVersion(combined[:40], ftls.VersionTLS12)
-	if err != nil {
-		t.Fatalf("create record 1: %v", err)
-	}
+	rec1 := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, combined[:40])
+	rec2 := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, combined[40:])
 
-	rec2, err := createTLSRecordForVersion(combined[40:], ftls.VersionTLS12)
-	if err != nil {
-		t.Fatalf("create record 2: %v", err)
-	}
-
-	conn := &stubConn{chunks: []readChunk{{data: append(rec1, rec2...)}}}
+	conn := &testutil.StubConn{Chunks: []testutil.ReadChunk{{Data: append(rec1, rec2...)}}}
 	res, err := readRawHandshakeResponse(conn)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -282,26 +204,5 @@ func TestReadRawHandshakeResponseExtractsDHPrimeBits(t *testing.T) {
 
 	if res.DHPrimeBits != 768 {
 		t.Fatalf("expected DHPrimeBits=768, got %d", res.DHPrimeBits)
-	}
-}
-
-func TestCreateTLSRecordForVersionTooLarge(t *testing.T) {
-	_, err := createTLSRecordForVersion(make([]byte, 65536), ftls.VersionTLS12)
-	if err == nil || !strings.Contains(err.Error(), "handshake message too large") {
-		t.Fatalf("expected too large error, got %v", err)
-	}
-}
-
-func TestIsTimeoutError(t *testing.T) {
-	if !isTimeoutError(timeoutErr{}) {
-		t.Fatal("expected timeoutErr to return true")
-	}
-
-	if isTimeoutError(nonTimeoutNetErr{}) {
-		t.Fatal("expected nonTimeoutNetErr to return false")
-	}
-
-	if isTimeoutError(errors.New("plain error")) {
-		t.Fatal("expected plain error to return false")
 	}
 }

@@ -2,10 +2,15 @@ package ccs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/jsandas/tls-vuln-checker/internal/result"
+	"github.com/jsandas/tls-vuln-checker/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 )
 
 func TestCheckCCS(t *testing.T) {
@@ -41,7 +46,7 @@ func TestCheckCCS(t *testing.T) {
 			}
 
 			// Send ServerHelloDone
-			serverHelloDoneMsg := []byte{recordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
+			serverHelloDoneMsg := []byte{tlsutil.RecordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
 				handshakeTypeServerHelloDone, 0x00, 0x00, 0x00}
 
 			_, err = conn.Write(serverHelloDoneMsg)
@@ -58,7 +63,7 @@ func TestCheckCCS(t *testing.T) {
 			}
 
 			// A safe server sends a fatal alert for an unexpected CCS.
-			alertMsg := []byte{recordTypeAlert, 0x03, 0x01, 0x00, 0x02, alertLevelFatal, alertUnexpectedMessage}
+			alertMsg := []byte{tlsutil.RecordTypeAlert, 0x03, 0x01, 0x00, 0x02, tlsutil.AlertLevelFatal, alertUnexpectedMessage}
 
 			conn.Write(alertMsg)
 		}()
@@ -73,7 +78,7 @@ func TestCheckCCS(t *testing.T) {
 			t.Fatalf("Check failed with an unexpected error: %v", err)
 		}
 
-		if r.Vulnerable != notVulnerable {
+		if r.Vulnerable != result.NotVulnerable {
 			t.Errorf("Expected server to be not vulnerable, got: %s", r.Vulnerable)
 		}
 	})
@@ -88,11 +93,6 @@ func TestCheckCCS(t *testing.T) {
 	})
 
 	t.Run("NoResponseServer", func(t *testing.T) {
-		old := startTLSFunc
-		startTLSFunc = func(ctx context.Context, conn net.Conn, port string) error { return nil }
-
-		t.Cleanup(func() { startTLSFunc = old })
-
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 
 		defer cancel()
@@ -121,7 +121,7 @@ func TestCheckCCS(t *testing.T) {
 				return
 			}
 
-			serverHelloDoneMsg := []byte{recordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
+			serverHelloDoneMsg := []byte{tlsutil.RecordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
 				handshakeTypeServerHelloDone, 0x00, 0x00, 0x00}
 
 			_, err = conn.Write(serverHelloDoneMsg)
@@ -132,14 +132,14 @@ func TestCheckCCS(t *testing.T) {
 
 		host, port, _ := net.SplitHostPort(ln.Addr().String())
 
-		var r CCSInjection
+		r := CCSInjection{StartTLS: testutil.NoopStartTLS}
 
 		err = r.Check(host, port)
 		if err != nil {
 			t.Fatalf("Check failed with an unexpected error: %v", err)
 		}
 
-		if r.Vulnerable != notVulnerable {
+		if r.Vulnerable != result.NotVulnerable {
 			t.Errorf("Expected server to be not vulnerable when it closes after unexpected CCS, got: %s", r.Vulnerable)
 		}
 	})
@@ -179,7 +179,7 @@ func TestCheckCCS(t *testing.T) {
 			// This signals that the server part of the handshake is over.
 			// Record Header: Handshake, TLS 1.0, length 4
 			// Handshake Header: ServerHelloDone, length 0
-			serverHelloDoneMsg := []byte{recordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
+			serverHelloDoneMsg := []byte{tlsutil.RecordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
 				handshakeTypeServerHelloDone, 0x00, 0x00, 0x00}
 
 			_, err = conn.Write(serverHelloDoneMsg)
@@ -227,7 +227,7 @@ func TestCheckCCS(t *testing.T) {
 			t.Fatalf("Check failed with an unexpected error: %v", err)
 		}
 
-		if r.Vulnerable != vulnerable {
+		if r.Vulnerable != result.Vulnerable {
 			t.Errorf("Expected server to be vulnerable, got: %s", r.Vulnerable)
 		}
 	})
@@ -265,7 +265,7 @@ func TestCheckCCS(t *testing.T) {
 				return
 			}
 
-			serverHelloDoneMsg := []byte{recordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
+			serverHelloDoneMsg := []byte{tlsutil.RecordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
 				handshakeTypeServerHelloDone, 0x00, 0x00, 0x00}
 
 			_, err = conn.Write(serverHelloDoneMsg)
@@ -281,7 +281,7 @@ func TestCheckCCS(t *testing.T) {
 			}
 
 			// Simulate patched OpenSSL 1.1.x: fatal alert with desc=70 (record_overflow).
-			fatalAlert := []byte{recordTypeAlert, 0x03, 0x01, 0x00, 0x02, alertLevelFatal, 0x46}
+			fatalAlert := []byte{tlsutil.RecordTypeAlert, 0x03, 0x01, 0x00, 0x02, tlsutil.AlertLevelFatal, 0x46}
 			_, _ = conn.Write(fatalAlert)
 		}()
 
@@ -294,7 +294,7 @@ func TestCheckCCS(t *testing.T) {
 			t.Fatalf("Check failed with an unexpected error: %v", err)
 		}
 
-		if r.Vulnerable != notVulnerable {
+		if r.Vulnerable != result.NotVulnerable {
 			t.Errorf("Expected server to be NOT vulnerable when it responds with any fatal alert, "+
 				"got: %s", r.Vulnerable)
 		}
@@ -330,7 +330,7 @@ func TestCheckCCS(t *testing.T) {
 				return
 			}
 
-			serverHelloDoneMsg := []byte{recordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
+			serverHelloDoneMsg := []byte{tlsutil.RecordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
 				handshakeTypeServerHelloDone, 0x00, 0x00, 0x00}
 
 			_, err = conn.Write(serverHelloDoneMsg)
@@ -346,7 +346,7 @@ func TestCheckCCS(t *testing.T) {
 				return
 			}
 
-			warningAlert := []byte{recordTypeAlert, 0x03, 0x01, 0x00, 0x02, 0x01, alertUnexpectedMessage}
+			warningAlert := []byte{tlsutil.RecordTypeAlert, 0x03, 0x01, 0x00, 0x02, 0x01, alertUnexpectedMessage}
 
 			_, err = conn.Write(warningAlert)
 			if err != nil {
@@ -361,7 +361,7 @@ func TestCheckCCS(t *testing.T) {
 				return
 			}
 
-			fatalAlert := []byte{recordTypeAlert, 0x03, 0x01, 0x00, 0x02, alertLevelFatal, alertUnexpectedMessage}
+			fatalAlert := []byte{tlsutil.RecordTypeAlert, 0x03, 0x01, 0x00, 0x02, tlsutil.AlertLevelFatal, alertUnexpectedMessage}
 			_, _ = conn.Write(fatalAlert)
 		}()
 
@@ -374,7 +374,7 @@ func TestCheckCCS(t *testing.T) {
 			t.Fatalf("Check failed with an unexpected error: %v", err)
 		}
 
-		if r.Vulnerable != notVulnerable {
+		if r.Vulnerable != result.NotVulnerable {
 			t.Errorf("Expected server to be not vulnerable after fatal second response, got: %s", r.Vulnerable)
 		}
 	})
@@ -409,7 +409,7 @@ func TestCheckCCS(t *testing.T) {
 				return
 			}
 
-			serverHelloDoneMsg := []byte{recordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
+			serverHelloDoneMsg := []byte{tlsutil.RecordTypeHandshake, 0x03, 0x01, 0x00, 0x04,
 				handshakeTypeServerHelloDone, 0x00, 0x00, 0x00}
 
 			_, err = conn.Write(serverHelloDoneMsg)
@@ -425,7 +425,7 @@ func TestCheckCCS(t *testing.T) {
 				return
 			}
 
-			appData := []byte{recordTypeApplicationData, 0x03, 0x01, 0x00, 0x05, 'h', 'e', 'l', 'l', 'o'}
+			appData := []byte{tlsutil.RecordTypeApplicationData, 0x03, 0x01, 0x00, 0x05, 'h', 'e', 'l', 'l', 'o'}
 			_, _ = conn.Write(appData)
 
 			io.Copy(io.Discard, conn)
@@ -440,8 +440,30 @@ func TestCheckCCS(t *testing.T) {
 			t.Fatalf("Check failed with an unexpected error: %v", err)
 		}
 
-		if r.Vulnerable != vulnerable {
+		if r.Vulnerable != result.Vulnerable {
 			t.Errorf("Expected server to be vulnerable when it responds with AppData, got: %s", r.Vulnerable)
+		}
+	})
+
+	t.Run("CanceledContextReturnsError", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		r := CCSInjection{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return nil, ctx.Err()
+			},
+		}
+
+		err := r.CheckContext(ctx, "example.com", "443")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if r.Vulnerable != result.Error {
+			t.Fatalf("expected vulnerable=%s, got %s", result.Error, r.Vulnerable)
 		}
 	})
 }

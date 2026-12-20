@@ -12,12 +12,10 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"math"
-	"strings"
 )
 
 // ProbeVector selects the cryptographic MAC/padding construction for an encrypted CBC record.
@@ -144,30 +142,6 @@ func tlsPRF(version uint16, result, secret, label, seed []byte) error {
 	default:
 		return fmt.Errorf("unsupported tls version for prf: 0x%04x", version)
 	}
-}
-
-func parseKeyLogMasterSecret(logData []byte) ([]byte, []byte, error) {
-	lines := strings.Split(string(logData), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		fields := strings.Fields(strings.TrimSpace(lines[i]))
-		if len(fields) != 3 || fields[0] != "CLIENT_RANDOM" {
-			continue
-		}
-
-		clientRandom, err := hex.DecodeString(fields[1])
-		if err != nil || len(clientRandom) != 32 {
-			continue
-		}
-
-		masterSecret, err := hex.DecodeString(fields[2])
-		if err != nil || len(masterSecret) != 48 {
-			continue
-		}
-
-		return clientRandom, masterSecret, nil
-	}
-
-	return nil, nil, errors.New("CLIENT_RANDOM master secret not found in key log")
 }
 
 type cbcSession struct {

@@ -1,33 +1,30 @@
 package poodleactive
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"slices"
 	"strconv"
-	"sync"
-	"syscall"
 	"time"
 
 	"github.com/jsandas/starttls-go/starttls"
 
+	"github.com/jsandas/tls-vuln-checker/internal/result"
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodlecommon"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
 const (
 	// ResultNotVulnerable indicates the check completed and found no vulnerability.
-	ResultNotVulnerable = "no"
+	ResultNotVulnerable = result.NotVulnerable
 	// ResultVulnerable indicates the check detected the target vulnerability.
-	ResultVulnerable = "yes"
+	ResultVulnerable = result.Vulnerable
 	// ResultError indicates the check could not complete due to an error.
-	ResultError = "error"
+	ResultError = result.Error
 
 	defaultProfileTimeout = 15 * time.Second
 	defaultProbeTimeout   = 5 * time.Second
@@ -35,7 +32,7 @@ const (
 	defaultReadTimeout    = 1 * time.Second
 	defaultWriteTimeout   = 2 * time.Second
 
-	alertLevelFatal uint8 = 2
+	alertLevelFatal uint8 = tlsutil.AlertLevelFatal
 )
 
 // OracleKind identifies which POODLE-family oracle probe to execute.
@@ -134,7 +131,7 @@ type probeTarget struct {
 }
 
 // ProfileBuilderFunc builds a TLS capability profile for a target endpoint.
-type ProfileBuilderFunc func(ctx context.Context, host, port string) (*tlsprofile.Profile, error)
+type ProfileBuilderFunc = tlsprofile.BuilderFunc
 
 // VariantProbeFunc runs a specific POODLE-family active oracle probe.
 type VariantProbeFunc func(ctx context.Context, host, port string, profile *tlsprofile.Profile, kind OracleKind) (bool, error)
@@ -149,7 +146,7 @@ func RunCheck(
 	probeVariant VariantProbeFunc,
 ) (string, error) {
 	if buildProfile == nil {
-		buildProfile = defaultBuildProfile
+		buildProfile = tlsprofile.Build
 	}
 
 	profileCtx := ctx
@@ -207,16 +204,17 @@ func DefaultVariantProbe(ctx context.Context, host, port string, profile *tlspro
 	return NewProber().CheckVariant(ctx, host, port, profile, kind)
 }
 
-func defaultBuildProfile(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
-	return tlsprofile.NewProfiler().Build(ctx, host, port)
-}
-
 // CheckPaddingOracle probes for any ApplicationData POODLE-family oracle
 // (POODLE-TLS, GOLDENDOODLE, or Zombie POODLE) using decrypted TLS alerts.
 func CheckPaddingOracle(host, port string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
 	defer cancel()
 
+	return CheckPaddingOracleContext(ctx, host, port)
+}
+
+// CheckPaddingOracleContext probes for any ApplicationData POODLE-family oracle using ctx.
+func CheckPaddingOracleContext(ctx context.Context, host, port string) (bool, error) {
 	prober := NewProber()
 	for _, kind := range []OracleKind{KindPOODLETLS, KindGOLDENDOODLE, KindZombiePOODLE} {
 		detected, err := prober.CheckVariant(ctx, host, port, nil, kind)
@@ -531,7 +529,7 @@ func (p *Prober) runAppDataProbe(
 		return Behavior{}, probeTarget{}, err
 	}
 
-	var keyLog lockedBuffer
+	var keyLog tlsutil.LockedBuffer
 	tap := &handshakeTapConn{Conn: rawConn}
 
 	cfg := &tls.Config{
@@ -539,7 +537,7 @@ func (p *Prober) runAppDataProbe(
 		InsecureSkipVerify: true,
 		MinVersion:         target.version,
 		MaxVersion:         target.version,
-		ServerName:         serverNameFromHost(host),
+		ServerName:         tlsutil.ServerNameFromHost(host),
 		CipherSuites:       target.cipherSuites,
 		KeyLogWriter:       &keyLog,
 	}
@@ -553,7 +551,7 @@ func (p *Prober) runAppDataProbe(
 		return Behavior{}, probeTarget{}, errors.New("server hello was not captured during handshake")
 	}
 
-	clientRandom, masterSecret, err := parseKeyLogMasterSecret(keyLog.Bytes())
+	clientRandom, masterSecret, err := tlsutil.ParseKeyLogMasterSecret(keyLog.Bytes())
 	if err != nil {
 		return Behavior{}, probeTarget{}, err
 	}
@@ -574,7 +572,7 @@ func (p *Prober) runAppDataProbe(
 		return Behavior{}, probeTarget{}, err
 	}
 
-	if err = setWriteDeadline(rawConn, probeCtx, defaultWriteTimeout); err != nil {
+	if err = tlsutil.ApplyWriteDeadline(rawConn, probeCtx, defaultWriteTimeout); err != nil {
 		return Behavior{}, probeTarget{}, err
 	}
 
@@ -582,7 +580,7 @@ func (p *Prober) runAppDataProbe(
 		return Behavior{}, probeTarget{}, err
 	}
 
-	if err = setReadDeadline(rawConn, probeCtx, p.readTimeout()); err != nil {
+	if err = tlsutil.ApplyReadDeadline(rawConn, probeCtx, p.readTimeout()); err != nil {
 		return Behavior{}, probeTarget{}, err
 	}
 
@@ -622,7 +620,7 @@ func (p *Prober) runFinishedProbe(
 		return Behavior{}, probeTarget{}, err
 	}
 
-	var keyLog lockedBuffer
+	var keyLog tlsutil.LockedBuffer
 	var negotiatedVersion uint16
 	var negotiatedSuite uint16
 	var interceptErr error
@@ -635,7 +633,7 @@ func (p *Prober) runFinishedProbe(
 			return nil, interceptErr
 		}
 
-		clientRandom, masterSecret, parseErr := parseKeyLogMasterSecret(keyLog.Bytes())
+		clientRandom, masterSecret, parseErr := tlsutil.ParseKeyLogMasterSecret(keyLog.Bytes())
 		if parseErr != nil {
 			interceptErr = parseErr
 
@@ -679,7 +677,7 @@ func (p *Prober) runFinishedProbe(
 		InsecureSkipVerify: true,
 		MinVersion:         target.version,
 		MaxVersion:         target.version,
-		ServerName:         serverNameFromHost(host),
+		ServerName:         tlsutil.ServerNameFromHost(host),
 		CipherSuites:       target.cipherSuites,
 		KeyLogWriter:       &keyLog,
 	}
@@ -702,7 +700,7 @@ func (p *Prober) runFinishedProbe(
 		return Behavior{}, probeTarget{}, err
 	}
 
-	if err = setReadDeadline(rawConn, probeCtx, p.readTimeout()); err != nil {
+	if err = tlsutil.ApplyReadDeadline(rawConn, probeCtx, p.readTimeout()); err != nil {
 		return Behavior{}, probeTarget{}, err
 	}
 
@@ -723,15 +721,15 @@ func (p *Prober) runFinishedProbe(
 func readServerBehavior(conn net.Conn, session *cbcSession, encrypted bool) (Behavior, error) {
 	var behavior Behavior
 
-	header := make([]byte, 5)
-	if _, err := io.ReadFull(conn, header); err != nil {
-		if isTimeoutError(err) {
+	recType, _, body, err := tlsutil.ReadTLSRecord(conn)
+	if err != nil {
+		if tlsutil.IsTimeoutError(err) {
 			behavior.TimedOut = true
 
 			return behavior, nil
 		}
 
-		if isConnectionClosedErr(err) {
+		if tlsutil.IsConnectionClosed(err) {
 			behavior.ConnectionClosed = true
 
 			return behavior, nil
@@ -740,25 +738,7 @@ func readServerBehavior(conn net.Conn, session *cbcSession, encrypted bool) (Beh
 		return Behavior{}, err
 	}
 
-	behavior.RecordType = header[0]
-	length := int(binary.BigEndian.Uint16(header[3:5]))
-	body := make([]byte, length)
-
-	if _, err := io.ReadFull(conn, body); err != nil {
-		if isTimeoutError(err) {
-			behavior.TimedOut = true
-
-			return behavior, nil
-		}
-
-		if isConnectionClosedErr(err) {
-			behavior.ConnectionClosed = true
-
-			return behavior, nil
-		}
-
-		return Behavior{}, err
-	}
+	behavior.RecordType = recType
 
 	if encrypted && session != nil {
 		if behavior.RecordType == tlsRecordTypeAlert && len(body) == 2 {
@@ -815,82 +795,4 @@ func behaviorSignature(b Behavior) string {
 	return strconv.Itoa(int(b.RecordType)) + ":" +
 		strconv.Itoa(int(b.AlertLevel)) + ":" +
 		strconv.Itoa(int(b.AlertDescription))
-}
-
-func isTimeoutError(err error) bool {
-	var netErr net.Error
-
-	if errors.As(err, &netErr) {
-		return netErr.Timeout()
-	}
-
-	return false
-}
-
-func isConnectionClosedErr(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	if errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNRESET) {
-		return true
-	}
-
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
-		if errors.Is(opErr.Err, syscall.EPIPE) || errors.Is(opErr.Err, syscall.ECONNRESET) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func setReadDeadline(conn net.Conn, ctx context.Context, d time.Duration) error {
-	deadline := time.Now().Add(d)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-
-	return conn.SetReadDeadline(deadline)
-}
-
-func setWriteDeadline(conn net.Conn, ctx context.Context, d time.Duration) error {
-	deadline := time.Now().Add(d)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-
-	return conn.SetWriteDeadline(deadline)
-}
-
-func serverNameFromHost(host string) string {
-	if ip := net.ParseIP(host); ip != nil {
-		return ""
-	}
-
-	return host
-}
-
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) Bytes() []byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return append([]byte(nil), b.buf.Bytes()...)
 }

@@ -4,24 +4,25 @@ import (
 	"context"
 	"time"
 
+	"github.com/jsandas/tls-vuln-checker/internal/result"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodlecommon"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
-const (
-	notVulnerable = "no"
-	vulnerable    = "yes"
-	testFailed    = "error"
-
-	defaultCheckTimeout = 15 * time.Second
-)
-
-// profileBuilderFunc is package-level for deterministic tests.
-var profileBuilderFunc = buildProfile
+const defaultCheckTimeout = 15 * time.Second
 
 // POODLESSL checks for SSLv3 + CBC cipher support.
 type POODLESSL struct {
-	Vulnerable string `json:"vulnerable"`
+	Vulnerable     string                 `json:"vulnerable"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+}
+
+func (p *POODLESSL) profileBuilder() tlsprofile.BuilderFunc {
+	if p != nil && p.ProfileBuilder != nil {
+		return p.ProfileBuilder
+	}
+
+	return tlsprofile.Build
 }
 
 // Check reports vulnerable when SSLv3 and a CBC suite are both supported.
@@ -34,9 +35,9 @@ func (p *POODLESSL) Check(host, port string) error {
 
 // CheckContext reports vulnerable when SSLv3 and a CBC suite are both supported using ctx.
 func (p *POODLESSL) CheckContext(ctx context.Context, host, port string) error {
-	profile, err := profileBuilderFunc(ctx, host, port)
+	profile, err := p.profileBuilder()(ctx, host, port)
 	if err != nil {
-		p.Vulnerable = testFailed
+		p.Vulnerable = result.Error
 
 		return err
 	}
@@ -47,18 +48,12 @@ func (p *POODLESSL) CheckContext(ctx context.Context, host, port string) error {
 // CheckWithProfile evaluates an already-collected TLS profile for SSLv3 + CBC support.
 func (p *POODLESSL) CheckWithProfile(profile *tlsprofile.Profile) error {
 	if poodlecommon.HasSSLv3CBCSupport(profile) {
-		p.Vulnerable = vulnerable
+		p.Vulnerable = result.Vulnerable
 
 		return nil
 	}
 
-	p.Vulnerable = notVulnerable
+	p.Vulnerable = result.NotVulnerable
 
 	return nil
-}
-
-func buildProfile(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
-	profiler := tlsprofile.NewProfiler()
-
-	return profiler.Build(ctx, host, port)
 }

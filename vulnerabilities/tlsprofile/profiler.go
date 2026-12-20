@@ -13,6 +13,8 @@ import (
 
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
+
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 )
 
 const (
@@ -20,15 +22,54 @@ const (
 	maxConcurrentProbes = 6
 )
 
-// dialContextFunc, startTLSFunc, and raw handshake hooks are package-level for tests.
-var dialContextFunc = (&net.Dialer{}).DialContext
-var startTLSFunc = starttls.StartTLS
-var performRawTLSHandshakeFunc = performRawTLSHandshake
-var performRawSSLv2HandshakeFunc = performRawSSLv2Handshake
+// BuilderFunc builds a TLS capability profile for a target endpoint.
+type BuilderFunc func(ctx context.Context, host, port string) (*Profile, error)
+
+// Build probes the target using a default Profiler.
+func Build(ctx context.Context, host, port string) (*Profile, error) {
+	return NewProfiler().Build(ctx, host, port)
+}
 
 // Profiler probes a target endpoint for TLS capabilities.
 type Profiler struct {
-	Timeout time.Duration
+	Timeout     time.Duration
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
+	StartTLS    func(ctx context.Context, conn net.Conn, port string) error
+
+	performRawTLSHandshake   func(ctx context.Context, timeout time.Duration, host, port string, version uint16, ciphers []uint16, compressions []uint8) (*rawHandshakeResult, error)
+	performRawSSLv2Handshake func(ctx context.Context, timeout time.Duration, host, port string) (*rawSSLv2Result, error)
+}
+
+func (p *Profiler) dialFunc() func(context.Context, string, string) (net.Conn, error) {
+	if p != nil && p.DialContext != nil {
+		return p.DialContext
+	}
+
+	return (&net.Dialer{}).DialContext
+}
+
+func (p *Profiler) startTLSFunc() func(context.Context, net.Conn, string) error {
+	if p != nil && p.StartTLS != nil {
+		return p.StartTLS
+	}
+
+	return starttls.StartTLS
+}
+
+func (p *Profiler) rawTLSHandshakeFunc() func(context.Context, time.Duration, string, string, uint16, []uint16, []uint8) (*rawHandshakeResult, error) {
+	if p != nil && p.performRawTLSHandshake != nil {
+		return p.performRawTLSHandshake
+	}
+
+	return p.performRawTLSHandshakeDefault
+}
+
+func (p *Profiler) rawSSLv2HandshakeFunc() func(context.Context, time.Duration, string, string) (*rawSSLv2Result, error) {
+	if p != nil && p.performRawSSLv2Handshake != nil {
+		return p.performRawSSLv2Handshake
+	}
+
+	return p.performRawSSLv2HandshakeDefault
 }
 
 // Profile contains protocol and cipher support observed from a target.
@@ -122,10 +163,6 @@ func NewProfiler() *Profiler {
 
 // Build probes the target and returns a TLS capability profile.
 func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, error) {
-	if ctx == nil {
-		return nil, errors.New("context is required")
-	}
-
 	if host == "" {
 		return nil, errors.New("host is required")
 	}
@@ -246,7 +283,7 @@ func (p *Profiler) probeVersions(
 				}
 				defer releaseSem(sem)
 
-				supported, err := probeVersion(ctx, timeout, host, port, ver)
+				supported, err := p.probeVersion(ctx, timeout, host, port, ver)
 				if err != nil {
 					recordError(ver, "go-tls", err)
 				}
@@ -268,7 +305,7 @@ func (p *Profiler) probeVersions(
 			}
 			defer releaseSem(sem)
 
-			supported, dhBits, sslv2Ciphers, err := probeVersionRaw(ctx, timeout, host, port, ver)
+			supported, dhBits, sslv2Ciphers, err := p.probeVersionRaw(ctx, timeout, host, port, ver)
 			if err != nil {
 				recordError(ver, "raw", err)
 			}
@@ -361,9 +398,9 @@ func (p *Profiler) probeCiphers(
 			)
 
 			if j.useRaw {
-				supported, dhBits, err = probeCipherSuiteRaw(ctx, timeout, host, port, j.version, j.suite)
+				supported, dhBits, err = p.probeCipherSuiteRaw(ctx, timeout, host, port, j.version, j.suite)
 			} else {
-				supported, err = probeCipherSuite(ctx, timeout, host, port, j.version, j.suite)
+				supported, err = p.probeCipherSuite(ctx, timeout, host, port, j.version, j.suite)
 			}
 
 			if err != nil {
@@ -442,7 +479,7 @@ func (p *Profiler) probeCompressions(
 			}
 			defer releaseSem(sem)
 
-			supported, err := probeCompressionSupport(ctx, timeout, host, port, ver)
+			supported, err := p.probeCompressionSupport(ctx, timeout, host, port, ver)
 			mu.Lock()
 			defer mu.Unlock()
 
@@ -498,7 +535,7 @@ func recordMinDHBits(dst map[uint16]int, version uint16, bits int) {
 	}
 }
 
-func probeVersion(
+func (p *Profiler) probeVersion(
 	ctx context.Context,
 	timeout time.Duration,
 	host, port string,
@@ -509,21 +546,21 @@ func probeVersion(
 		InsecureSkipVerify: true,
 		MinVersion:         version,
 		MaxVersion:         version,
-		ServerName:         serverNameFromHost(host),
+		ServerName:         tlsutil.ServerNameFromHost(host),
 	}
 
 	if version <= tls.VersionTLS12 {
 		cfg.CipherSuites = cipherSuitesForVersion(version)
 	}
 
-	if err := handshake(ctx, timeout, host, port, cfg); err != nil {
+	if err := p.handshake(ctx, timeout, host, port, cfg); err != nil {
 		return false, err
 	}
 
 	return true, nil
 }
 
-func probeCipherSuite(
+func (p *Profiler) probeCipherSuite(
 	ctx context.Context,
 	timeout time.Duration,
 	host, port string,
@@ -535,11 +572,11 @@ func probeCipherSuite(
 		InsecureSkipVerify: true,
 		MinVersion:         version,
 		MaxVersion:         version,
-		ServerName:         serverNameFromHost(host),
+		ServerName:         tlsutil.ServerNameFromHost(host),
 		CipherSuites:       []uint16{suite},
 	}
 
-	err := handshake(ctx, timeout, host, port, cfg)
+	err := p.handshake(ctx, timeout, host, port, cfg)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return false, ctxErr
@@ -551,14 +588,14 @@ func probeCipherSuite(
 	return true, nil
 }
 
-func probeVersionRaw(
+func (p *Profiler) probeVersionRaw(
 	ctx context.Context,
 	timeout time.Duration,
 	host, port string,
 	version uint16,
 ) (bool, int, []uint32, error) {
 	if version == ftls.VersionSSL20 {
-		result, err := performRawSSLv2HandshakeFunc(ctx, timeout, host, port)
+		result, err := p.rawSSLv2HandshakeFunc()(ctx, timeout, host, port)
 		if err != nil {
 			return false, 0, nil, err
 		}
@@ -570,7 +607,7 @@ func probeVersionRaw(
 		return result.Protocol == ftls.VersionSSL20, 0, result.Ciphers, nil
 	}
 
-	result, err := performRawTLSHandshakeFunc(ctx, timeout, host, port, version, nil, nil)
+	result, err := p.rawTLSHandshakeFunc()(ctx, timeout, host, port, version, nil, nil)
 	if err != nil {
 		return false, 0, nil, err
 	}
@@ -582,7 +619,7 @@ func probeVersionRaw(
 	return result.Protocol == version, result.DHPrimeBits, nil, nil
 }
 
-func probeCipherSuiteRaw(
+func (p *Profiler) probeCipherSuiteRaw(
 	ctx context.Context,
 	timeout time.Duration,
 	host, port string,
@@ -593,7 +630,7 @@ func probeCipherSuiteRaw(
 		return false, 0, nil
 	}
 
-	result, err := performRawTLSHandshakeFunc(ctx, timeout, host, port, version, []uint16{suite}, nil)
+	result, err := p.rawTLSHandshakeFunc()(ctx, timeout, host, port, version, []uint16{suite}, nil)
 	if err != nil {
 		return false, 0, err
 	}
@@ -609,18 +646,18 @@ func probeCipherSuiteRaw(
 	return false, 0, nil
 }
 
-func handshake(ctx context.Context, timeout time.Duration, host, port string, cfg *tls.Config) error {
+func (p *Profiler) handshake(ctx context.Context, timeout time.Duration, host, port string, cfg *tls.Config) error {
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	target := net.JoinHostPort(host, port)
 
-	conn, err := dialContextFunc(probeCtx, "tcp", target)
+	conn, err := p.dialFunc()(probeCtx, "tcp", target)
 	if err != nil {
 		return err
 	}
 
-	if err = startTLSFunc(probeCtx, conn, port); err != nil {
+	if err = p.startTLSFunc()(probeCtx, conn, port); err != nil {
 		_ = conn.Close()
 
 		return fmt.Errorf("starttls: %w", err)
@@ -653,14 +690,6 @@ func cipherSuitesForVersion(version uint16) []uint16 {
 	slices.Sort(ids)
 
 	return ids
-}
-
-func serverNameFromHost(host string) string {
-	if ip := net.ParseIP(host); ip != nil {
-		return ""
-	}
-
-	return host
 }
 
 func mergeVersionError(errorMap map[uint16]string, version uint16, source string, err error) {

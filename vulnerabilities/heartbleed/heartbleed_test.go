@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jsandas/tls-vuln-checker/internal/result"
+	"github.com/jsandas/tls-vuln-checker/internal/testutil"
 )
 
 func TestHeartbleedExtensionDisabled(t *testing.T) {
@@ -33,15 +37,15 @@ func TestHeartbleedExtensionDisabled(t *testing.T) {
 
 	r.Check(host, port, 771)
 
-	if r.Vulnerable == vulnerable || r.ExtensionEnabled {
-		t.Errorf("Wrong return, got: %s/%v, want: %s/%v.", r.Vulnerable, r.ExtensionEnabled, notApplicable, false)
+	if r.Vulnerable == result.Vulnerable || r.ExtensionEnabled {
+		t.Errorf("Wrong return, got: %s/%v, want: %s/%v.", r.Vulnerable, r.ExtensionEnabled, result.NotApplicable, false)
 	}
 
 	var rTLS13 Heartbleed
 	rTLS13.Check(host, port, 772)
 
-	if rTLS13.Vulnerable == vulnerable || rTLS13.ExtensionEnabled {
-		t.Errorf("Wrong return, got: %v/%v, want: %s/%v.", rTLS13.Vulnerable, rTLS13.ExtensionEnabled, notVulnerable, false)
+	if rTLS13.Vulnerable == result.Vulnerable || rTLS13.ExtensionEnabled {
+		t.Errorf("Wrong return, got: %v/%v, want: %s/%v.", rTLS13.Vulnerable, rTLS13.ExtensionEnabled, result.NotVulnerable, false)
 	}
 }
 
@@ -101,13 +105,14 @@ func TestHeartbleedWithMockStartTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to listen: %v", err)
 	}
+	// Register wait before ln.Close() so LIFO defers close the listener first and unblock Accept().
+	serverDone := make(chan struct{})
+	defer func() { <-serverDone }()
 	defer ln.Close()
 
 	// Start a server goroutine that responds with a ServerHello-like
 	// byte sequence containing the heartbeat extension so the
 	// check path will detect it.
-	serverDone := make(chan struct{})
-
 	go func() {
 		defer close(serverDone)
 
@@ -159,20 +164,10 @@ func TestHeartbleedWithMockStartTLS(t *testing.T) {
 		_, _ = conn.Write(heartbeatResp)
 	}()
 
-	defer func() { <-serverDone }() // Wait for server goroutine to finish
-
 	host := "127.0.0.1"
 	port := fmt.Sprintf("%d", ln.Addr().(*net.TCPAddr).Port)
 
-	// Mock startTLSFunc so the Check function doesn't attempt a real
-	// StartTLS handshake; our test server already returns the bytes
-	// expected by the parser.
-	old := startTLSFunc
-	startTLSFunc = func(ctx context.Context, conn net.Conn, port string) error { return nil }
-
-	defer func() { startTLSFunc = old }()
-
-	var h Heartbleed
+	h := Heartbleed{StartTLS: testutil.NoopStartTLS}
 
 	err = h.Check(host, port, 771)
 	if err != nil {
@@ -183,9 +178,32 @@ func TestHeartbleedWithMockStartTLS(t *testing.T) {
 		t.Fatalf("expected heartbeat extension to be detected")
 	}
 
-	if h.Vulnerable != vulnerable {
+	if h.Vulnerable != result.Vulnerable {
 		t.Fatalf("expected server to be detected as vulnerable when returning large payload, got status=%s", h.Vulnerable)
 	}
 
 	fmt.Printf("TestHeartbleedWithMockStartTLS completed: extension=%v vulnerable=%s\n", h.ExtensionEnabled, h.Vulnerable)
+}
+
+func TestHeartbleedCheckContextCanceled(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	h := Heartbleed{
+		StartTLS: testutil.NoopStartTLS,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return nil, ctx.Err()
+		},
+	}
+
+	err := h.CheckContext(ctx, "example.com", "443", 771)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	if h.Vulnerable != result.Error {
+		t.Fatalf("expected vulnerable=%s, got %s", result.Error, h.Vulnerable)
+	}
 }

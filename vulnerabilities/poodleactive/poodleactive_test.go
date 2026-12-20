@@ -18,10 +18,13 @@ import (
 	"math/big"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/jsandas/tls-vuln-checker/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
 	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
 )
 
@@ -109,44 +112,6 @@ func newSelfSignedECDSACert(t *testing.T) tls.Certificate {
 
 	return testECDSACert
 }
-
-type timeoutErr struct{}
-
-func (timeoutErr) Error() string   { return "i/o timeout" }
-func (timeoutErr) Timeout() bool   { return true }
-func (timeoutErr) Temporary() bool { return false }
-
-type dummyAddr string
-
-func (d dummyAddr) Network() string { return "pipe" }
-func (d dummyAddr) String() string  { return string(d) }
-
-type stubConn struct {
-	reader  io.Reader
-	readErr error
-}
-
-func (c *stubConn) Read(p []byte) (int, error) {
-	if c.readErr != nil {
-		return 0, c.readErr
-	}
-
-	if c.reader == nil {
-		return 0, io.EOF
-	}
-
-	return c.reader.Read(p)
-}
-
-func (c *stubConn) Write(p []byte) (int, error)      { return len(p), nil }
-func (c *stubConn) Close() error                     { return nil }
-func (c *stubConn) LocalAddr() net.Addr              { return dummyAddr("local") }
-func (c *stubConn) RemoteAddr() net.Addr             { return dummyAddr("remote") }
-func (c *stubConn) SetDeadline(time.Time) error      { return nil }
-func (c *stubConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *stubConn) SetWriteDeadline(time.Time) error { return nil }
-
-func noopStartTLS(context.Context, net.Conn, string) error { return nil }
 
 func TestCBCRecordLayerRoundTripAndVectors(t *testing.T) {
 	cases := []struct {
@@ -265,7 +230,7 @@ func TestRealPatchedGoTLSServer(t *testing.T) {
 			t.Cleanup(wg.Wait)
 
 			prober := &Prober{
-				StartTLS:    noopStartTLS,
+				StartTLS:    testutil.NoopStartTLS,
 				Timeout:     5 * time.Second,
 				ReadTimeout: 1 * time.Second,
 				DialContext: func(context.Context, string, string) (net.Conn, error) {
@@ -432,7 +397,7 @@ func TestOracleClassificationMatrix(t *testing.T) {
 			t.Cleanup(wg.Wait)
 
 			prober := &Prober{
-				StartTLS:    noopStartTLS,
+				StartTLS:    testutil.NoopStartTLS,
 				Timeout:     5 * time.Second,
 				ReadTimeout: 150 * time.Millisecond,
 				DialContext: func(context.Context, string, string) (net.Conn, error) {
@@ -464,7 +429,7 @@ func TestOracleClassificationMatrix(t *testing.T) {
 
 func TestReadServerBehaviorErrorsAndClassification(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
-		got, err := readServerBehavior(&stubConn{readErr: timeoutErr{}}, nil, false)
+		got, err := readServerBehavior(&testutil.StubConn{ReadErr: testutil.TimeoutErr{}}, nil, false)
 		if err != nil || !got.TimedOut {
 			t.Fatalf("expected timeout behavior, got (%+v, %v)", got, err)
 		}
@@ -482,7 +447,7 @@ func TestReadServerBehaviorErrorsAndClassification(t *testing.T) {
 		{"op_err_reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}},
 	} {
 		t.Run("closed_"+tc.name, func(t *testing.T) {
-			got, err := readServerBehavior(&stubConn{readErr: tc.err}, nil, false)
+			got, err := readServerBehavior(&testutil.StubConn{ReadErr: tc.err}, nil, false)
 			if err != nil || !got.ConnectionClosed {
 				t.Fatalf("expected closed behavior for %s, got (%+v, %v)", tc.name, got, err)
 			}
@@ -501,7 +466,7 @@ func TestReadServerBehaviorErrorsAndClassification(t *testing.T) {
 		// Craft an encrypted alert record with bogus ciphertext (>= 32 bytes) so it cannot be treated as plaintext.
 		bogusPayload := bytes.Repeat([]byte{0xab}, 48)
 		rec := tlsRecord(tlsRecordTypeAlert, tls.VersionTLS12, bogusPayload)
-		if _, err := readServerBehavior(&stubConn{reader: bytes.NewReader(rec)}, sess, true); err == nil {
+		if _, err := readServerBehavior(&testutil.StubConn{Reader: bytes.NewReader(rec)}, sess, true); err == nil {
 			t.Fatal("expected error when encrypted alert cannot be decrypted")
 		}
 	})
@@ -511,8 +476,12 @@ func TestContextCancellationAndDialErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
+	if _, err := CheckPaddingOracleContext(ctx, "127.0.0.1", "443"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected CheckPaddingOracleContext to return context.Canceled, got %v", err)
+	}
+
 	prober := &Prober{
-		StartTLS: noopStartTLS,
+		StartTLS: testutil.NoopStartTLS,
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
 			return nil, errors.New("should not dial canceled ctx")
 		},
@@ -524,7 +493,7 @@ func TestContextCancellationAndDialErrors(t *testing.T) {
 
 	dialErr := errors.New("dial boom")
 	prober2 := &Prober{
-		StartTLS: noopStartTLS,
+		StartTLS: testutil.NoopStartTLS,
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
 			return nil, dialErr
 		},
@@ -540,7 +509,7 @@ func TestContextCancellationAndDialErrors(t *testing.T) {
 			return startTLSErr
 		},
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
-			return &stubConn{}, nil
+			return &testutil.StubConn{}, nil
 		},
 	}
 
@@ -574,10 +543,6 @@ func TestSelectProbeTargetsAndHelpers(t *testing.T) {
 	fallbackTargets := selectProbeTargets(dheOnly)
 	if len(fallbackTargets) != 1 || len(fallbackTargets[0].cipherSuites) == 0 {
 		t.Fatalf("expected Go CBC fallback targets, got %+v", fallbackTargets)
-	}
-
-	if serverNameFromHost("127.0.0.1") != "" || serverNameFromHost("::1") != "" || serverNameFromHost("example.com") != "example.com" {
-		t.Fatal("unexpected serverNameFromHost results")
 	}
 
 	if KindPOODLETLS.String() == "" || KindZombiePOODLE.String() == "" || KindGOLDENDOODLE.String() == "" || KindSleepingPOODLE.String() == "" {
@@ -646,7 +611,7 @@ type serverTapConn struct {
 	net.Conn
 	version             uint16
 	suite               uint16
-	keyLog              *lockedBuffer
+	keyLog              *tlsutil.LockedBuffer
 	serverRandom        []byte
 	clientEncrypted     bool
 	serverEncrypted     bool
@@ -692,7 +657,7 @@ func (c *serverTapConn) Read(p []byte) (int, error) {
 
 			recBody := append([]byte(nil), c.clientRecordBuf[5:recTotal]...)
 			if c.onBadFinished != nil && c.keyLog != nil {
-				clientRandom, masterSecret, parseErr := parseKeyLogMasterSecret(c.keyLog.Bytes())
+				clientRandom, masterSecret, parseErr := tlsutil.ParseKeyLogMasterSecret(c.keyLog.Bytes())
 				if parseErr == nil {
 					sess, sessErr := newCBCSession(c.version, c.suite, masterSecret, clientRandom, c.serverRandom)
 					if sessErr == nil {
@@ -825,7 +790,7 @@ func serveSimulatedCBCServer(
 	t.Helper()
 
 	_ = rawConn.SetDeadline(time.Now().Add(4 * time.Second))
-	var keyLog lockedBuffer
+	var keyLog tlsutil.LockedBuffer
 	interceptFin := mode == modeSleepingPOODLEAlert || mode == modeSleepingPOODLEAccept
 	tap := &serverTapConn{
 		Conn:              rawConn,
@@ -847,7 +812,7 @@ func serveSimulatedCBCServer(
 	err := srv.Handshake()
 	if tap.finishedIntercepted {
 
-		clientRandom, masterSecret, parseErr := parseKeyLogMasterSecret(keyLog.Bytes())
+		clientRandom, masterSecret, parseErr := tlsutil.ParseKeyLogMasterSecret(keyLog.Bytes())
 		if parseErr != nil {
 			return
 		}
@@ -890,7 +855,7 @@ func serveSimulatedCBCServer(
 		return
 	}
 
-	clientRandom, masterSecret, err := parseKeyLogMasterSecret(keyLog.Bytes())
+	clientRandom, masterSecret, err := tlsutil.ParseKeyLogMasterSecret(keyLog.Bytes())
 	if err != nil {
 		return
 	}
@@ -986,4 +951,246 @@ func tlsRecord(recordType uint8, version uint16, payload []byte) []byte {
 	copy(record[5:], payload)
 
 	return record
+}
+
+func TestRunCheckAndDefaults(t *testing.T) {
+	t.Parallel()
+
+	cbcProf := &tlsprofile.Profile{
+		Host:              "example.com",
+		Port:              "443",
+		SupportedVersions: []uint16{tls.VersionTLS12},
+		SupportedCipherSuites: map[uint16][]uint16{
+			tls.VersionTLS12: {tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
+		},
+	}
+
+	// Default nil buildProfile validates host and returns ResultError.
+	if res, err := RunCheck(context.Background(), "", "443", KindPOODLETLS, nil, nil); err == nil || res != ResultError {
+		t.Fatalf("expected (error, err) for empty host with default builder, got (%s, %v)", res, err)
+	}
+
+	// Injected buildProfile error.
+	if res, err := RunCheck(context.Background(), "example.com", "443", KindPOODLETLS,
+		func(context.Context, string, string) (*tlsprofile.Profile, error) { return nil, errors.New("boom") },
+		nil); err == nil || res != ResultError {
+		t.Fatalf("expected (error, err), got (%s, %v)", res, err)
+	}
+
+	// Non-CBC profile skips probe.
+	called := false
+	res, err := RunCheck(context.Background(), "example.com", "443", KindZombiePOODLE,
+		func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			return &tlsprofile.Profile{SupportedVersions: []uint16{tls.VersionTLS13}}, nil
+		},
+		func(context.Context, string, string, *tlsprofile.Profile, OracleKind) (bool, error) {
+			called = true
+
+			return true, nil
+		})
+	if err != nil || res != ResultNotVulnerable || called {
+		t.Fatalf("expected (no, nil, not called), got (%s, %v, %v)", res, err, called)
+	}
+
+	// CBC profile vulnerable / not vulnerable / error.
+	res, err = RunCheck(context.Background(), "example.com", "443", KindPOODLETLS,
+		func(context.Context, string, string) (*tlsprofile.Profile, error) { return cbcProf, nil },
+		func(context.Context, string, string, *tlsprofile.Profile, OracleKind) (bool, error) { return true, nil })
+	if err != nil || res != ResultVulnerable {
+		t.Fatalf("expected (yes, nil), got (%s, %v)", res, err)
+	}
+
+	res, err = RunCheck(context.Background(), "example.com", "443", KindGOLDENDOODLE,
+		func(context.Context, string, string) (*tlsprofile.Profile, error) { return cbcProf, nil },
+		func(context.Context, string, string, *tlsprofile.Profile, OracleKind) (bool, error) {
+			return false, nil
+		})
+	if err != nil || res != ResultNotVulnerable {
+		t.Fatalf("expected (no, nil), got (%s, %v)", res, err)
+	}
+
+	res, err = RunCheck(context.Background(), "example.com", "443", KindSleepingPOODLE,
+		func(context.Context, string, string) (*tlsprofile.Profile, error) { return cbcProf, nil },
+		func(context.Context, string, string, *tlsprofile.Profile, OracleKind) (bool, error) {
+			return false, errors.New("probe boom")
+		})
+	if err == nil || res != ResultError {
+		t.Fatalf("expected (error, err), got (%s, %v)", res, err)
+	}
+
+	// RunCheckWithProfile with nil probeVariant exercises DefaultVariantProbe safely via canceled ctx.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if res, err := RunCheckWithProfile(ctx, cbcProf, KindPOODLETLS, nil); !errors.Is(err, context.Canceled) || res != ResultError {
+		t.Fatalf("expected (error, canceled), got (%s, %v)", res, err)
+	}
+
+	// OracleKind unknown string & CheckVariant error.
+	if got := OracleKind(99).String(); got != "unknown" {
+		t.Fatalf("expected unknown OracleKind string, got %q", got)
+	}
+	var zero Prober
+	if zero.dialFunc() == nil || zero.startTLSFunc() == nil || zero.probeTimeout() <= 0 || zero.readTimeout() <= 0 {
+		t.Fatal("expected zero Prober helpers to return defaults")
+	}
+	if _, err := zero.CheckVariant(context.Background(), "example.com", "443", nil, OracleKind(99)); err == nil {
+		t.Fatal("expected error for unknown oracle kind")
+	}
+
+	// CheckPaddingOracle hits canceled/unreachable path cleanly via unused loopback port.
+	if _, err := CheckPaddingOracle("127.0.0.1", "0"); err == nil {
+		t.Fatal("expected error from CheckPaddingOracle on port 0")
+	}
+}
+
+func TestFallbackAndReadBehaviorBranches(t *testing.T) {
+	t.Parallel()
+
+	p := NewProber()
+	if _, _, err := p.runAppDataWithFallback(context.Background(), "example.com", "443", nil, VectorValid); err == nil {
+		t.Fatal("expected error for empty app data targets")
+	}
+	if _, _, err := p.runFinishedWithFallback(context.Background(), "example.com", "443", nil, VectorValid); err == nil {
+		t.Fatal("expected error for empty finished targets")
+	}
+
+	dialErr := errors.New("dial boom")
+	p.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, dialErr }
+	targets := []probeTarget{{version: tls.VersionTLS12, cipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA}}}
+	if _, _, err := p.runFinishedWithFallback(context.Background(), "example.com", "443", targets, VectorValid); !errors.Is(err, dialErr) {
+		t.Fatalf("expected dial error from runFinishedWithFallback, got %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := p.runFinishedWithFallback(ctx, "example.com", "443", targets, VectorValid); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from runFinishedWithFallback, got %v", err)
+	}
+	if _, _, err := p.runFinishedProbe(ctx, "example.com", "443", targets[0], VectorValid); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from runFinishedProbe, got %v", err)
+	}
+
+	// readServerBehavior additional branches.
+	masterSecret := bytes.Repeat([]byte{0x01}, 48)
+	clientRandom := bytes.Repeat([]byte{0x02}, 32)
+	serverRandom := bytes.Repeat([]byte{0x03}, 32)
+	sess, err := newCBCSession(tls.VersionTLS12, tls.TLS_RSA_WITH_AES_128_CBC_SHA, masterSecret, clientRandom, serverRandom)
+	if err != nil {
+		t.Fatalf("newCBCSession failed: %v", err)
+	}
+
+	// 2-byte plaintext alert when encrypted=true.
+	plainAlert := tlsRecord(tlsRecordTypeAlert, tls.VersionTLS12, []byte{alertLevelFatal, 20})
+	b, err := readServerBehavior(&testutil.StubConn{Reader: bytes.NewReader(plainAlert)}, sess, true)
+	if err != nil || b.AlertDecrypted || b.AlertDescription != 20 {
+		t.Fatalf("expected undecrypted 2-byte alert, got (%+v, %v)", b, err)
+	}
+
+	// Non-alert undecryptable record returns (behavior, nil).
+	badApp := tlsRecord(tlsRecordTypeApplicationData, tls.VersionTLS12, bytes.Repeat([]byte{0xcd}, 48))
+	b, err = readServerBehavior(&testutil.StubConn{Reader: bytes.NewReader(badApp)}, sess, true)
+	if err != nil || b.RecordType != tlsRecordTypeApplicationData {
+		t.Fatalf("expected app data behavior on decrypt failure, got (%+v, %v)", b, err)
+	}
+
+	// Unexpected read error propagates.
+	rdErr := errors.New("unexpected read err")
+	if _, err := readServerBehavior(&testutil.StubConn{ReadErr: rdErr}, nil, false); !errors.Is(err, rdErr) {
+		t.Fatalf("expected read error, got %v", err)
+	}
+
+	// behaviorSignature formatting.
+	if behaviorSignature(Behavior{TimedOut: true}) != "timeout" ||
+		behaviorSignature(Behavior{ConnectionClosed: true}) != "closed" ||
+		behaviorSignature(Behavior{RecordType: 21, AlertLevel: 2, AlertDescription: 20}) != "21:2:20" {
+		t.Fatal("unexpected behaviorSignature results")
+	}
+
+	// selectProbeTargets with empty supported versions falls back to nil target list.
+	if got := selectProbeTargets(&tlsprofile.Profile{}); len(got) == 0 {
+		t.Fatal("expected fallback probe targets for empty profile")
+	}
+
+	// Follow-up probe error propagation on each oracle check.
+	errAfterFirst := func(failOn int, mode simServerMode) {
+		t.Helper()
+		cert := newSelfSignedRSACert(t)
+		var dials atomic.Int32
+		prober := &Prober{
+			StartTLS:    testutil.NoopStartTLS,
+			Timeout:     3 * time.Second,
+			ReadTimeout: 150 * time.Millisecond,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				if int(dials.Add(1)) == failOn {
+					return nil, dialErr
+				}
+				cConn, sConn := net.Pipe()
+				go func() {
+					defer sConn.Close()
+					serveSimulatedCBCServer(t, sConn, cert, tls.VersionTLS12, tls.TLS_RSA_WITH_AES_128_CBC_SHA, mode)
+				}()
+
+				return cConn, nil
+			},
+		}
+		target := &tlsprofile.Profile{
+			SupportedVersions:     []uint16{tls.VersionTLS12},
+			SupportedCipherSuites: map[uint16][]uint16{tls.VersionTLS12: {tls.TLS_RSA_WITH_AES_128_CBC_SHA}},
+		}
+		switch mode {
+		case modePOODLETLS:
+			if _, err := prober.CheckPOODLETLS(context.Background(), "127.0.0.1", "443", target); !errors.Is(err, dialErr) {
+				t.Fatalf("expected POODLE-TLS follow-up error on dial %d, got %v", failOn, err)
+			}
+		case modePOODLETLSSilent:
+			if failOn == 3 {
+				if _, err := prober.CheckPOODLETLS(context.Background(), "127.0.0.1", "443", target); !errors.Is(err, dialErr) {
+					t.Fatalf("expected POODLE-TLS silent follow-up error on dial %d, got %v", failOn, err)
+				}
+			} else {
+				if _, err := prober.CheckZombiePOODLE(context.Background(), "127.0.0.1", "443", target); !errors.Is(err, dialErr) {
+					t.Fatalf("expected ZombiePOODLE silent follow-up error on dial %d, got %v", failOn, err)
+				}
+			}
+		case modeZombiePOODLE:
+			if _, err := prober.CheckZombiePOODLE(context.Background(), "127.0.0.1", "443", target); !errors.Is(err, dialErr) {
+				t.Fatalf("expected ZombiePOODLE follow-up error on dial %d, got %v", failOn, err)
+			}
+		case modeGOLDENDOODLE:
+			if _, err := prober.CheckGOLDENDOODLE(context.Background(), "127.0.0.1", "443", target); !errors.Is(err, dialErr) {
+				t.Fatalf("expected GOLDENDOODLE follow-up error on dial %d, got %v", failOn, err)
+			}
+		case modePatched:
+			if _, err := prober.CheckSleepingPOODLE(context.Background(), "127.0.0.1", "443", target); !errors.Is(err, dialErr) {
+				t.Fatalf("expected SleepingPOODLE follow-up error on dial %d, got %v", failOn, err)
+			}
+		}
+	}
+
+	errAfterFirst(2, modePOODLETLS)
+	errAfterFirst(3, modePOODLETLSSilent)
+	errAfterFirst(2, modeZombiePOODLE)
+	errAfterFirst(3, modeZombiePOODLE)
+	errAfterFirst(4, modePOODLETLSSilent)
+	errAfterFirst(2, modeGOLDENDOODLE)
+	errAfterFirst(3, modeGOLDENDOODLE)
+	errAfterFirst(2, modePatched)
+	errAfterFirst(3, modePatched)
+	errAfterFirst(4, modePatched)
+
+	// runAppDataProbe / runFinishedProbe error on non-TLS conn (EOF during handshake).
+	proberEOF := &Prober{
+		StartTLS:    testutil.NoopStartTLS,
+		Timeout:     time.Second,
+		ReadTimeout: 100 * time.Millisecond,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return &testutil.StubConn{ReadErr: io.EOF}, nil
+		},
+	}
+	if _, _, err := proberEOF.runFinishedProbe(context.Background(), "127.0.0.1", "443", targets[0], VectorValid); err == nil {
+		t.Fatal("expected handshake error from runFinishedProbe")
+	}
+	if _, _, err := proberEOF.runAppDataProbe(context.Background(), "127.0.0.1", "443", targets[0], VectorValid); err == nil {
+		t.Fatal("expected handshake error from runAppDataProbe")
+	}
 }
