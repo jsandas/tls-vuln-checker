@@ -268,11 +268,17 @@ func buildClientKeyExchange(pub *rsa.PublicKey, valid bool) ([]byte, error) {
 	binary.BigEndian.PutUint16(body[:2], uint16(len(encrypted))) // #nosec G115
 	copy(body[2:], encrypted)
 
-	handshake := make([]byte, 4+len(body))
+	bodyLen := len(body)
+	if bodyLen > 0xffffff {
+		return nil, fmt.Errorf("client key exchange body too large: %d bytes", bodyLen)
+	}
+
+	var bodyLenBuf [4]byte
+	binary.BigEndian.PutUint32(bodyLenBuf[:], uint32(bodyLen))
+
+	handshake := make([]byte, 4+bodyLen)
 	handshake[0] = handshakeTypeClientKeyExchg
-	handshake[1] = byte(len(body) >> 16)
-	handshake[2] = byte(len(body) >> 8)
-	handshake[3] = byte(len(body))
+	copy(handshake[1:4], bodyLenBuf[1:4])
 	copy(handshake[4:], body)
 
 	record := make([]byte, 5+len(handshake))
@@ -307,14 +313,18 @@ func buildClientHello(host string) []byte {
 	hello = append(hello, 0x00)
 	hello = append(hello, 0x00, 0x06)
 	for _, s := range cfg.CipherSuites {
-		hello = append(hello, byte(s>>8), byte(s))
+		hello = binary.BigEndian.AppendUint16(hello, s)
 	}
 	hello = append(hello, 0x01, 0x00)
 
 	length := len(hello) - 4
-	hello[1] = byte(length >> 16)
-	hello[2] = byte(length >> 8)
-	hello[3] = byte(length)
+	if length < 0 || length > 0xffffff {
+		panic(fmt.Sprintf("client hello too large: %d bytes", length))
+	}
+
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(length))
+	copy(hello[1:4], lenBuf[1:4])
 
 	record := make([]byte, 5+len(hello))
 	record[0] = recordTypeHandshake

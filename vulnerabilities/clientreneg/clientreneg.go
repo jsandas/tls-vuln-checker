@@ -2,7 +2,10 @@ package clientreneg
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"math"
 	"net"
 	"time"
 
@@ -135,12 +138,16 @@ func buildClientHello(host string) ([]byte, error) {
 		return nil, err
 	}
 
-	record := make([]byte, 5+len(hello))
+	helloLen := len(hello)
+	if helloLen > math.MaxUint16 {
+		return nil, fmt.Errorf("client hello too large: %d bytes", helloLen)
+	}
+
+	record := make([]byte, 5+helloLen)
 	record[0] = 0x16
 	record[1] = 0x03
 	record[2] = 0x03
-	record[3] = byte(len(hello) >> 8)
-	record[4] = byte(len(hello))
+	binary.BigEndian.PutUint16(record[3:5], uint16(helloLen))
 	copy(record[5:], hello)
 
 	return record, nil
