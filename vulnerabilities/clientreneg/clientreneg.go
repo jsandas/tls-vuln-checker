@@ -24,7 +24,8 @@ const (
 	recordTypeAlert          = 0x15
 )
 
-// startTLSFunc is package-level for deterministic tests.
+// dialContextFunc, startTLSFunc, and probeFunc are package-level for deterministic tests.
+var dialContextFunc = (&net.Dialer{}).DialContext
 var startTLSFunc = starttls.StartTLS
 var probeFunc = probeRenegotiation
 
@@ -58,8 +59,7 @@ func (c *ClientInitiatedRenegotiation) Check(host, port string) error {
 
 func probeRenegotiation(ctx context.Context, host, port string) (bool, error) {
 	target := net.JoinHostPort(host, port)
-	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(ctx, "tcp", target)
+	conn, err := dialContextFunc(ctx, "tcp", target)
 	if err != nil {
 		return false, err
 	}
