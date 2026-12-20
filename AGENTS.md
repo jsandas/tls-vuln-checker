@@ -1,100 +1,60 @@
 # Coding Standards for tls-vuln-checker
 
-This file specifies the coding standards enforced by golangci-lint for this project.
+This file specifies the coding standards and required checks for agents and contributors working on this repository.
 
-## Linters Enabled
+## Required Checks for Agents
 
-The following linters are enabled and must pass:
+Before completing changes, agents must run:
 
-### Code Quality & Correctness
-- **asciicheck**: Detects non-ASCII characters in comments
-- **contextcheck**: Ensures context.Context is passed correctly to functions that need it
-- **errcheck**: Ensures all errors are checked and handled
-- **govet**: Runs go vet to find suspicious constructs
+```bash
+make quality    # Runs fmt-check, go-mod-tidy, and golangci-lint
+make security   # Runs gosec ./...
+```
+
+Both commands must pass.
+
+## Formatting & Imports
+
+- **gofmt**: Code must be formatted with `gofmt -s` (checked by `make fmt-check`; fix with `make fmt`).
+- **goimports**: Enabled in `.golangci.yml` with local prefix `github.com/jsandas/tls-vuln-checker`.
+
+## Linters Enabled (`golangci-lint`)
+
+The following linters are enabled in `.golangci.yml` and must pass:
+
+- **errcheck**: Ensures all errors and type assertions (`check-type-assertions: true`) are checked and handled
+- **govet**: Runs `go vet` to find suspicious constructs
+- **ineffassign**: Detects ineffectual assignments
 - **staticcheck**: High-confidence static analysis checks
-- **unconvert**: Removes unnecessary type conversions
-- **unused**: Detects unused constants, variables, functions, and types
-- **misspell**: Finds commonly misspelled English words in comments
+- **unused**: Finds unused constants, variables, functions, and types
+- **revive**: Fast, configurable Go linter (`exported` rule disabled)
 
-### Complexity & Duplication
-- **dupl**: Finds duplicated code blocks (threshold: 100 lines)
-- **gocyclo**: Checks cyclomatic complexity (max: 14)
-- **lll**: Enforces line length limits
+## Security Scanning
 
-### Security
-- **gosec**: Scans for security vulnerabilities
-
-### Code Style & Readability
-- **godot**: Ensures Go doc comments end with a period
-- **gocritic**: Detects code style and best practice issues
-- **goheader**: Enforces file header requirements
-- **noctx**: Detects function calls without context in database/sql operations
-- **noinlineerr**: Avoids inlining errors without wrapping
-- **nakedret**: Detects naked returns (return without explicit values)
-- **whitespace**: Detects trailing whitespace and blank line issues
-- **wsl_v5**: Enforces Whitespace Linting rules (proper spacing between statements)
-- **funcorder**: Ensures function declarations are ordered consistently
-- **embeddedstructfieldcheck**: Detects embedded struct field issues
-- **nolintlint**: Ensures nolint directives are valid
-- **rowserrcheck**: Checks for RowsErr() usage in database operations
-- **goprintffuncname**: Ensures Printf-like functions have "f" suffix
+Security scanning is run separately from `golangci-lint` via `gosec ./...` (`make security`). Intentional TLS-scanner exceptions (such as `InsecureSkipVerify` or legacy cipher suites) should use targeted `//gosec:disable` or `#nosec` justifications where needed.
 
 ## Exclusions
 
-### Test Files
-The following linters are disabled for `*_test.go` files:
-- gocyclo (complexity check not needed for tests)
-- errcheck (error checking not required in test setup)
-- dupl (code duplication acceptable in tests)
-- gosec (security checks less critical in tests)
-
-### Generated Code
-Linting for generated code uses lax rules and applies preset exclusions for:
-- comments
-- common-false-positives
-- legacy
-- std-error-handling
-
-### Excluded Paths
-- `third_party/`: Third-party code
-- `builtin/`: Built-in code
-- `examples/`: Example code
-
-## Complexity Thresholds
-
-- **dupl threshold**: 100 lines (code blocks with 100+ duplicate lines trigger warnings)
-- **gocyclo min-complexity**: 14 (functions with cyclomatic complexity > 14 trigger warnings)
+- **Presets**: `std-error-handling`, `common-false-positives`
+- **Test files (`*_test.go`)**: `errcheck` is disabled
 
 ## Best Practices
 
 When writing code for this project:
 
-1. **Error Handling**: Always check and handle errors explicitly
-2. **Context Passing**: Always pass context.Context to functions that need it
-3. **Documentation**: All exported functions must have doc comments ending with a period
-4. **Complexity**: Keep function cyclomatic complexity under 14
-5. **Duplication**: Avoid duplicating code blocks larger than 100 lines
-6. **Security**: Be aware of security vulnerabilities detected by gosec
-7. **Code Style**: Follow Go conventions and best practices as enforced by gocritic
+1. **Error Handling**: Check and handle errors and type assertions explicitly
+2. **Static Analysis**: Keep code clean under `govet`, `ineffassign`, `staticcheck`, `unused`, and `revive`
+3. **Formatting & Imports**: Run `gofmt -s` and group local imports under `github.com/jsandas/tls-vuln-checker`
+4. **Module Hygiene**: Keep `go.mod` and `go.sum` tidy (`go mod tidy`)
+5. **Security**: Address `gosec` findings and justify any intentional scanner exceptions
 
-## Running Linters
-
-To check your code against these standards:
+## Commands
 
 ```bash
-make lint              # Run golangci-lint (requires installation)
-make lint-install      # Install golangci-lint and run linting
+make quality         # Run fmt-check, go-mod-tidy, and lint
+make security        # Run gosec ./...
+make lint            # Run golangci-lint (requires installation)
+make lint-install    # Install golangci-lint and run linting
+make fmt             # Format code with gofmt -s -w .
+make test-unit       # Run unit tests
 ```
-
-Or directly:
-
-```bash
-golangci-lint run --timeout=5m
-```
-
-## Notes
-
-- Keep lines reasonably short to improve readability
-- Avoid naked returns; explicitly return values
-- Ensure proper whitespace between logical sections
-- Comment your code clearly, especially exported functions
