@@ -1,18 +1,18 @@
 package ccs
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"net"
+	"slices"
 	"time"
 
-	"github.com/jsandas/starttls-go/starttls"
+	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/internal/result"
-	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 /*
@@ -23,48 +23,66 @@ which allows man-in-the-middle attackers to trigger use of a zero
 length master key in certain OpenSSL-to-OpenSSL communications, and
 consequently hijack sessions or obtain sensitive information, via
 a crafted TLS handshake, aka the "CCS Injection" vulnerability.
+
+CVE-2014-0224 affects SSL 3.0, TLS 1.0, TLS 1.1, and TLS 1.2.
 */
 
 const (
-	defaultCheckTimeout = 5 * time.Second
+	defaultCheckTimeout = 15 * time.Second
 	ccsReadTimeout      = 1 * time.Second
 )
 
+var candidateVersions = []uint16{
+	ftls.VersionTLS12,
+	ftls.VersionTLS11,
+	ftls.VersionTLS10,
+	ftls.VersionSSL30,
+}
+
+var staticRSASuitesTLS12 = []uint16{
+	ftls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+	ftls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+	ftls.TLS_RSA_WITH_AES_256_CBC_SHA256,
+	ftls.TLS_RSA_WITH_AES_128_CBC_SHA256,
+	ftls.TLS_RSA_WITH_AES_256_CBC_SHA,
+	ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
+	ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+	ftls.TLS_RSA_WITH_RC4_128_SHA,
+}
+
+var staticRSASuitesLegacy = []uint16{
+	ftls.TLS_RSA_WITH_AES_256_CBC_SHA,
+	ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
+	ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+	ftls.TLS_RSA_WITH_RC4_128_SHA,
+}
+
 // CCSInjection checks for OpenSSL CCS Injection (CVE-2014-0224).
 type CCSInjection struct {
-	Vulnerable  string                                                               `json:"vulnerable"`
-	DialContext func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
-	StartTLS    func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
+	Vulnerable     string                                                               `json:"vulnerable"`
+	ProfileBuilder tlsprofile.BuilderFunc                                               `json:"-"`
+	DialContext    func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
+	StartTLS       func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
 }
 
-func (ccs *CCSInjection) dialFunc() func(context.Context, string, string) (net.Conn, error) {
-	if ccs != nil && ccs.DialContext != nil {
-		return ccs.DialContext
+func (ccs *CCSInjection) profileBuilderFunc() tlsprofile.BuilderFunc {
+	if ccs.ProfileBuilder != nil {
+		return ccs.ProfileBuilder
 	}
 
-	return (&net.Dialer{}).DialContext
-}
+	if ccs.DialContext != nil || ccs.StartTLS != nil {
+		p := &tlsprofile.Profiler{
+			DialContext: ccs.DialContext,
+			StartTLS:    ccs.StartTLS,
+		}
 
-func (ccs *CCSInjection) startTLSFunc() func(context.Context, net.Conn, string) error {
-	if ccs != nil && ccs.StartTLS != nil {
-		return ccs.StartTLS
+		return p.Build
 	}
 
-	return starttls.StartTLS
+	return tlsprofile.Build
 }
 
-// TLS handshake message types.
-const (
-	handshakeTypeClientHello     = 1
-	handshakeTypeServerHelloDone = 14
-)
-
-// TLS alert descriptions.
-const (
-	alertUnexpectedMessage = 10
-)
-
-// Check for CCS Injection vulnerability (CVE-2014-0224).
+// Check tests for CCS Injection vulnerability (CVE-2014-0224).
 func (ccs *CCSInjection) Check(host string, port string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
 	defer cancel()
@@ -72,112 +90,183 @@ func (ccs *CCSInjection) Check(host string, port string) error {
 	return ccs.CheckContext(ctx, host, port)
 }
 
-// CheckContext checks for CCS Injection vulnerability (CVE-2014-0224) using ctx.
+// CheckContext tests for CCS Injection vulnerability (CVE-2014-0224) using ctx.
 func (ccs *CCSInjection) CheckContext(ctx context.Context, host string, port string) error {
-	target := net.JoinHostPort(host, port)
-
-	conn, err := ccs.dialFunc()(ctx, "tcp", target)
+	profile, err := ccs.profileBuilderFunc()(ctx, host, port)
 	if err != nil {
 		ccs.Vulnerable = result.Error
 
 		return err
 	}
 
-	defer conn.Close()
+	return ccs.CheckWithProfile(ctx, profile)
+}
 
-	if err = tlsutil.ApplyContextDeadline(conn, ctx); err != nil {
+// CheckWithProfile evaluates profile and probes pre-TLS-1.3 versions for CCS Injection.
+func (ccs *CCSInjection) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
+	if profile == nil || profile.Host == "" || profile.Port == "" {
 		ccs.Vulnerable = result.Error
 
-		return err
+		return errors.New("valid TLS profile with host and port is required")
 	}
 
-	err = ccs.startTLSFunc()(ctx, conn, port)
-	if err != nil {
-		ccs.Vulnerable = result.Error
-
-		return err
+	var versions []uint16
+	for _, ver := range candidateVersions {
+		if profile.SupportsVersion(ver) {
+			versions = append(versions, ver)
+		}
 	}
 
-	clientHello := buildClientHello(host)
-	if len(clientHello) == 0 {
-		ccs.Vulnerable = result.Error
+	if len(versions) == 0 {
+		ccs.Vulnerable = result.NotVulnerable
 
-		return errors.New("failed to build ClientHello")
+		return nil
 	}
 
-	_, err = conn.Write(clientHello)
-	if err != nil {
-		ccs.Vulnerable = result.Error
-
-		return err
-	}
-
-	serverHelloDone := false
-	for !serverHelloDone {
-		recType, _, body, err := tlsutil.ReadTLSRecord(conn)
+	for _, ver := range versions {
+		suites := selectCipherSuites(profile, ver)
+		status, handshakeDone, err := ccs.probeVersion(ctx, profile.Host, profile.Port, ver, suites)
 		if err != nil {
-			if tlsutil.IsConnectionClosed(err) {
-				// Server closed before sending ServerHelloDone — unable to probe.
-				ccs.Vulnerable = result.NotVulnerable
-
-				return nil
-			}
-
 			ccs.Vulnerable = result.Error
 
 			return err
 		}
 
-		// If the server sent an alert during the handshake (e.g. protocol_version
-		// or handshake_failure because it does not support TLS 1.0), it cannot be
-		// exploited by CVE-2014-0224 which requires TLS ≤ 1.1 to be accepted.
-		if recType == tlsutil.RecordTypeAlert {
-			ccs.Vulnerable = result.NotVulnerable
+		if status == result.Vulnerable {
+			ccs.Vulnerable = result.Vulnerable
 
 			return nil
 		}
 
-		if recType != tlsutil.RecordTypeHandshake {
-			continue
+		if handshakeDone {
+			ccs.Vulnerable = status
+
+			return nil
+		}
+	}
+
+	ccs.Vulnerable = result.NotVulnerable
+
+	return nil
+}
+
+func defaultStaticRSASuites(version uint16) []uint16 {
+	if version == ftls.VersionTLS12 {
+		return append([]uint16(nil), staticRSASuitesTLS12...)
+	}
+
+	return append([]uint16(nil), staticRSASuitesLegacy...)
+}
+
+func selectCipherSuites(profile *tlsprofile.Profile, version uint16) []uint16 {
+	defaults := defaultStaticRSASuites(version)
+	profSuites := profile.CipherSuitesForVersion(version)
+	if len(profSuites) == 0 {
+		return defaults
+	}
+
+	// Prefer static RSA suites when supported so servers with
+	// ssl_prefer_server_ciphers on do not pick ECDHE/DHE instead.
+	var rsaSuites []uint16
+	for _, suite := range defaults {
+		if slices.Contains(profSuites, suite) {
+			rsaSuites = append(rsaSuites, suite)
+		}
+	}
+
+	if len(rsaSuites) > 0 {
+		return rsaSuites
+	}
+
+	return profSuites
+}
+
+func (ccs *CCSInjection) probeVersion(
+	ctx context.Context,
+	host, port string,
+	version uint16,
+	suites []uint16,
+) (string, bool, error) {
+	conn, err := tlsutil.DialAndStartTLS(ctx, ccs.DialContext, ccs.StartTLS, host, port)
+	if err != nil {
+		return result.Error, false, err
+	}
+	defer conn.Close()
+
+	clientHello, err := buildClientHello(host, version, suites)
+	if err != nil {
+		return result.Error, false, err
+	}
+
+	if _, err = conn.Write(clientHello); err != nil {
+		return result.Error, false, err
+	}
+
+	negotiatedVersion := version
+	hr := tlsutil.NewHandshakeReader(conn)
+	serverHelloDone := false
+
+	for !serverHelloDone {
+		msg, readErr := hr.Next()
+		if readErr != nil {
+			var alertErr *tlsutil.AlertError
+			if errors.As(readErr, &alertErr) {
+				// Server rejected the handshake (e.g., protocol_version or handshake_failure).
+				return result.NotVulnerable, false, nil
+			}
+
+			if tlsutil.IsConnectionClosed(readErr) {
+				// Server closed before sending ServerHelloDone — unable to probe this version.
+				return result.NotVulnerable, false, nil
+			}
+
+			return result.Error, false, readErr
 		}
 
-		// Guard against a malformed zero-length handshake record.
-		if len(body) == 0 {
-			continue
-		}
-
-		if body[0] == handshakeTypeServerHelloDone {
+		switch msg.Type {
+		case ftls.TypeServerHello:
+			sh := &ftls.ServerHelloMsg{}
+			if sh.Unmarshal(msg.Raw) && sh.Vers != 0 {
+				negotiatedVersion = sh.Vers
+			}
+		case ftls.TypeServerHelloDone:
 			serverHelloDone = true
 		}
 	}
 
-	// Send first CCS message
-	ccsMessage := []byte{tlsutil.RecordTypeChangeCipherSpec, 0x03, 0x01, 0x00, 0x01, 0x01}
-
-	_, err = conn.Write(ccsMessage)
+	status, err := runCCSStepMachine(ctx, conn, negotiatedVersion)
 	if err != nil {
-		ccs.Vulnerable = result.Error
-
-		return err
+		return result.Error, true, err
 	}
 
-	if err = tlsutil.ApplyReadDeadline(conn, ctx, ccsReadTimeout); err != nil {
-		ccs.Vulnerable = result.Error
+	return status, true, nil
+}
 
-		return err
+// runCCSStepMachine sends up to two premature ChangeCipherSpec records using
+// the negotiated TLS record version and interprets the server's responses.
+//
+// Decision logic:
+//   - Any fatal alert (any description) → server actively rejected the CCS → not vulnerable.
+//   - Connection closed → server dropped the connection on bad input → not vulnerable.
+//   - Handshake / CCS / AppData record → server processed the CCS and continued
+//     the handshake → conclusively vulnerable.
+//   - No response (timeout) → server silently accepted CCS #1 and switched to
+//     encrypted mode. A second CCS is sent; ANY response (including a fatal alert
+//     from the now-confused server) confirms the vulnerability.
+//   - Warning-level alert → ambiguous; send a second CCS for confirmation.
+func runCCSStepMachine(ctx context.Context, conn net.Conn, recordVersion uint16) (string, error) {
+	ccsMessage, err := tlsutil.BuildTLSRecord(tlsutil.RecordTypeChangeCipherSpec, recordVersion, []byte{0x01})
+	if err != nil {
+		return result.Error, err
 	}
 
-	// Read the server's response to the first CCS.
-	//
-	// Decision logic:
-	//   - Any fatal alert (any description) → server actively rejected the CCS → not vulnerable.
-	//   - Connection closed → server dropped the connection on bad input → not vulnerable.
-	//   - Handshake / CCS / AppData record → server processed the CCS and continued
-	//     the handshake → conclusively vulnerable.
-	//   - No response (timeout) → server silently accepted CCS #1 and switched to
-	//     encrypted mode. A second CCS is sent; ANY response (including a fatal alert
-	//     from the now-confused server) confirms the vulnerability.
-	//   - Warning-level alert → ambiguous; send a second CCS for confirmation.
+	if _, err = conn.Write(ccsMessage); err != nil {
+		return result.Error, err
+	}
+
+	if err = tlsutil.ApplyReadDeadline(ctx, conn, ccsReadTimeout); err != nil {
+		return result.Error, err
+	}
 
 	// ccs1TimedOut tracks whether CCS #1 went unanswered. When true, any response
 	// to CCS #2 is a vulnerable signature (the server entered encrypted mode).
@@ -186,111 +275,92 @@ func (ccs *CCSInjection) CheckContext(ctx context.Context, host string, port str
 	recType, _, body, err := tlsutil.ReadTLSRecord(conn)
 	if err == nil {
 		if isFatalAlert(recType, body) {
-			// Any fatal alert is a definitive rejection.
-			ccs.Vulnerable = result.NotVulnerable
-
-			return nil
+			return result.NotVulnerable, nil
 		}
 
 		if isContinuationRecord(recType) {
-			// Server processed the CCS and kept the handshake going.
-			ccs.Vulnerable = result.Vulnerable
-
-			return nil
+			return result.Vulnerable, nil
 		}
-
 		// Warning-level alert: ambiguous — fall through to second probe.
 	} else {
-		if tlsutil.IsConnectionClosed(err) {
-			// Server closed the connection on bad input — not vulnerable.
-			ccs.Vulnerable = result.NotVulnerable
-
-			return nil
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return result.Error, ctxErr
 		}
-		// Deadline exceeded: server accepted CCS #1 silently and switched to
-		// encrypted mode. Mark this so the second probe is interpreted correctly.
-		ccs1TimedOut = true
+
+		switch {
+		case tlsutil.IsConnectionClosed(err):
+			return result.NotVulnerable, nil
+		case tlsutil.IsTimeoutError(err):
+			ccs1TimedOut = true
+		default:
+			return result.Error, err
+		}
 	}
 
 	// Reset per-probe read deadline before the second write while preserving ctx's deadline.
-	if err = tlsutil.ResetReadDeadline(conn, ctx); err != nil {
-		ccs.Vulnerable = result.Error
-
-		return err
+	if err = tlsutil.ResetReadDeadline(ctx, conn); err != nil {
+		return result.Error, err
 	}
 
-	// Send a second CCS.
-	//   - If ccs1TimedOut: any server response (including a fatal alert triggered
-	//     by the server trying to decrypt CCS #2 after switching cipher state)
-	//     confirms the vulnerability. A second timeout also confirms it.
-	//   - If ccs1 returned a warning: a fatal alert here means eventual rejection
-	//     (not vulnerable); continuation or timeout means vulnerable.
-	_, err = conn.Write(ccsMessage)
-	if err != nil {
-		if tlsutil.IsConnectionClosed(err) {
-			if ccs1TimedOut {
-				// Server entered encrypted mode and then closed — vulnerable.
-				ccs.Vulnerable = result.Vulnerable
-			} else {
-				// Server closed after a warning on CCS #1 — treat as rejection.
-				ccs.Vulnerable = result.NotVulnerable
-			}
-		} else {
-			ccs.Vulnerable = result.Vulnerable
+	if _, err = conn.Write(ccsMessage); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return result.Error, ctxErr
 		}
 
-		return nil
+		if tlsutil.IsConnectionClosed(err) {
+			if ccs1TimedOut {
+				return result.Vulnerable, nil
+			}
+
+			return result.NotVulnerable, nil
+		}
+
+		return result.Error, err
 	}
 
-	if err = tlsutil.ApplyReadDeadline(conn, ctx, ccsReadTimeout); err != nil {
-		ccs.Vulnerable = result.Error
-
-		return err
+	if err = tlsutil.ApplyReadDeadline(ctx, conn, ccsReadTimeout); err != nil {
+		return result.Error, err
 	}
 
 	recType, _, body, err = tlsutil.ReadTLSRecord(conn)
 	if err != nil {
-		if tlsutil.IsConnectionClosed(err) {
-			if ccs1TimedOut {
-				// Connection closed after silent CCS #1 accept — vulnerable.
-				ccs.Vulnerable = result.Vulnerable
-			} else {
-				// Connection closed after warning on CCS #1 — deferred rejection.
-				ccs.Vulnerable = result.NotVulnerable
-			}
-
-			return nil
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return result.Error, ctxErr
 		}
 
-		// Timeout on CCS #2: server accepted both silently — vulnerable.
-		ccs.Vulnerable = result.Vulnerable
+		switch {
+		case tlsutil.IsConnectionClosed(err):
+			if ccs1TimedOut {
+				return result.Vulnerable, nil
+			}
 
-		return nil
+			return result.NotVulnerable, nil
+		case tlsutil.IsTimeoutError(err):
+			// Heuristic: both CCS records went unanswered, which matches a server
+			// that accepted them silently. Servers that simply ignore CCS may be
+			// misreported; this mirrors the behavior of common scanners.
+			return result.Vulnerable, nil
+		default:
+			return result.Error, err
+		}
 	}
 
-	// Server responded to CCS #2.
 	if isFatalAlert(recType, body) {
 		if ccs1TimedOut {
 			// Fatal alert after a silent CCS #1 means the server entered encrypted
 			// mode and is now failing to decrypt CCS #2 — conclusively vulnerable.
-			ccs.Vulnerable = result.Vulnerable
-		} else {
-			// Fatal alert after a warning on CCS #1 — server eventually rejected.
-			ccs.Vulnerable = result.NotVulnerable
+			return result.Vulnerable, nil
 		}
 
-		return nil
+		return result.NotVulnerable, nil
 	}
 
 	// Any other response (continuation record or warning) after CCS #2 — vulnerable.
-	ccs.Vulnerable = result.Vulnerable
-
-	return nil
+	return result.Vulnerable, nil
 }
 
 // isFatalAlert returns true for any fatal-level alert record, regardless of
-// the alert description. Any fatal alert is an unambiguous rejection of the
-// premature CCS — patched implementations may send unexpected_message (10),
+// the alert description. Patched implementations may send unexpected_message (10),
 // record_overflow (70), decode_error (50), or other codes.
 func isFatalAlert(recType uint8, body []byte) bool {
 	return recType == tlsutil.RecordTypeAlert && len(body) >= 2 &&
@@ -306,119 +376,44 @@ func isContinuationRecord(recType uint8) bool {
 		recType == tlsutil.RecordTypeApplicationData
 }
 
-// buildSNIExtension encodes a server_name_list for the given host per RFC 6066 §3.
-// The resulting bytes are the extension data payload (type + length header written by caller).
-func buildSNIExtension(host string) []byte {
-	// Strip port if present (e.g. "example.com:443" → "example.com").
-	h, _, err := net.SplitHostPort(host)
-	if err == nil {
-		host = h
+func buildClientHello(host string, version uint16, suites []uint16) ([]byte, error) {
+	if len(suites) == 0 {
+		suites = defaultStaticRSASuites(version)
 	}
 
-	name := []byte(host)
-	nameLen := len(name)
-	// server_name_list:
-	//   uint16  list_length  = 1 (name_type) + 2 (name_length) + nameLen
-	//   uint8   name_type    = 0x00 (host_name)
-	//   uint16  name_length
-	//   []byte  name
-	listLen := 1 + 2 + nameLen
-	buf := make([]byte, 2+1+2+nameLen)
-	binary.BigEndian.PutUint16(buf[0:], uint16(listLen)) // #nosec G115
-	buf[2] = 0x00                                        // name_type: host_name
-	binary.BigEndian.PutUint16(buf[3:], uint16(nameLen)) // #nosec G115
-	copy(buf[5:], name)
-
-	return buf
-}
-
-func buildClientHello(host string) []byte {
-	// A simplified but valid ClientHello.
-	// The handshake length must match the bytes written in the payload,
-	// otherwise many servers reject the message immediately.
 	random := make([]byte, 32)
-
-	_, err := rand.Read(random)
-	if err != nil {
-		return nil
+	if _, err := rand.Read(random); err != nil {
+		return nil, err
 	}
 
-	clientHello := new(bytes.Buffer)
-	// Handshake header: type + length placeholder
-	clientHello.WriteByte(handshakeTypeClientHello)
-	clientHello.Write([]byte{0x00, 0x00, 0x00})
-
-	// Client Version: TLS 1.0 (0x03 0x01).
-	//
-	// CVE-2014-0224 is a TLS ≤ 1.1 vulnerability. The distinguishing behaviour
-	// (a vulnerable server silently accepting an out-of-order CCS vs. a patched
-	// server rejecting it with a fatal alert) only manifests reliably when using
-	// TLS 1.0 with an RSA key exchange. With TLS 1.2 and ECDHE, both vulnerable
-	// and patched OpenSSL reject the premature CCS, making them indistinguishable.
-	//
-	// Servers that have TLS 1.0 disabled will send a protocol_version or
-	// handshake_failure alert during the ServerHelloDone wait; those are handled
-	// by the loop above and correctly reported as not vulnerable (a server that
-	// does not accept TLS 1.0 cannot be exploited by this CVE).
-	clientHello.Write([]byte{0x03, 0x01})
-
-	// Random
-	clientHello.Write(random)
-
-	// Session ID
-	clientHello.WriteByte(0x00)
-
-	// Cipher Suites: RSA key-exchange only (no DHE/ECDHE).
-	// RSA key exchange means no ServerKeyExchange message, so ServerHelloDone
-	// immediately follows the Certificate. Vulnerable OpenSSL will silently accept
-	// a CCS at this point; patched versions send a fatal alert.
-	cipherSuites := []uint16{
-		0x0035, // TLS_RSA_WITH_AES_256_CBC_SHA
-		0x002f, // TLS_RSA_WITH_AES_128_CBC_SHA
-		0x000a, // TLS_RSA_WITH_3DES_EDE_CBC_SHA
-		0x0005, // TLS_RSA_WITH_RC4_128_SHA
+	msg := &ftls.ClientHelloMsg{
+		Vers:               version,
+		Random:             random,
+		SessionId:          []byte{},
+		CipherSuites:       suites,
+		CompressionMethods: []uint8{ftls.CompressionNone},
 	}
 
-	err = binary.Write(clientHello, binary.BigEndian, uint16(len(cipherSuites)*2)) // #nosec G115
-	if err != nil {
-		return nil
+	if version >= ftls.VersionTLS10 {
+		msg.ServerName = tlsutil.ServerNameFromHost(host)
+		msg.SecureRenegotiationSupported = true
+		msg.SupportedPoints = []uint8{ftls.PointFormatUncompressed}
+		msg.SupportedCurves = []ftls.CurveID{ftls.X25519, ftls.CurveP256, ftls.CurveP384, ftls.CurveP521}
 	}
 
-	for _, suite := range cipherSuites {
-		err = binary.Write(clientHello, binary.BigEndian, suite)
-		if err != nil {
-			return nil
+	if version == ftls.VersionTLS12 {
+		msg.SupportedSignatureAlgorithms = []ftls.SignatureScheme{
+			ftls.PSSWithSHA256, ftls.ECDSAWithP256AndSHA256, ftls.PKCS1WithSHA256,
+			ftls.PSSWithSHA384, ftls.ECDSAWithP384AndSHA384, ftls.PKCS1WithSHA384,
+			ftls.PSSWithSHA512, ftls.ECDSAWithP521AndSHA512, ftls.PKCS1WithSHA512,
+			ftls.PKCS1WithSHA1, ftls.ECDSAWithSHA1,
 		}
 	}
 
-	// Compression Methods
-	clientHello.WriteByte(0x01) // Length
-	clientHello.WriteByte(0x00) // Null compression
-
-	// Extensions
-	sniData := buildSNIExtension(host)
-	extBuf := new(bytes.Buffer)
-	// SNI extension (type 0x0000)
-	extBuf.Write([]byte{0x00, 0x00})
-	_ = binary.Write(extBuf, binary.BigEndian, uint16(len(sniData))) // #nosec G115
-	extBuf.Write(sniData)
-	// Secure renegotiation (type 0xff01): one-byte empty extension data
-	// with a zero-length renegotiated_connection field.
-	extBuf.Write([]byte{0xff, 0x01, 0x00, 0x01, 0x00})
-	_ = binary.Write(clientHello, binary.BigEndian, uint16(extBuf.Len())) // #nosec G115
-	clientHello.Write(extBuf.Bytes())
-
-	payloadBytes := clientHello.Bytes()
-	handshakeLength := len(payloadBytes) - 4
-	// high byte of 24-bit handshake length (0 for this small ClientHello)
-	payloadBytes[1] = 0
-	payloadBytes[2] = byte(uint16(handshakeLength) >> 8) // #nosec G115
-	payloadBytes[3] = byte(uint16(handshakeLength))      // #nosec G115
-
-	record, err := tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, 0x0301, payloadBytes)
+	helloBytes, err := msg.MarshalMsg(false)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 
-	return record
+	return tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, version, helloBytes)
 }

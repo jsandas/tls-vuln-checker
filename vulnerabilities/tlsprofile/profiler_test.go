@@ -3,6 +3,7 @@ package tlsprofile
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -65,6 +66,18 @@ func TestBuildDetectsTLS12Server(t *testing.T) {
 	suites := profile.SupportedCipherSuites[tls.VersionTLS12]
 	if len(suites) == 0 {
 		t.Fatalf("expected at least one TLS 1.2 cipher suite, got none")
+	}
+
+	if profile.LeafCertificate == nil {
+		t.Fatal("expected LeafCertificate to be captured")
+	}
+
+	if len(profile.PeerCertificates) == 0 {
+		t.Fatal("expected PeerCertificates to be captured")
+	}
+
+	if profile.PublicKey() == nil {
+		t.Fatal("expected PublicKey() to be non-nil")
 	}
 }
 
@@ -266,6 +279,58 @@ func TestNilProfileHelpers(t *testing.T) {
 	if got := p.CipherSuitesForVersion(ftls.VersionTLS12); got != nil {
 		t.Fatalf("expected nil suites for nil profile, got %v", got)
 	}
+
+	if got := p.PublicKey(); got != nil {
+		t.Fatalf("expected nil public key for nil profile, got %v", got)
+	}
+
+	if got := (&Profile{}).PublicKey(); got != nil {
+		t.Fatalf("expected nil public key for empty profile, got %v", got)
+	}
+}
+
+func TestBuildCapturesSSLv3RawLeafCertificateDeterministically(t *testing.T) {
+	t.Parallel()
+
+	leafSSL3 := &x509.Certificate{Raw: []byte{0x01}}
+	leafTLS12 := &x509.Certificate{Raw: []byte{0x02}}
+
+	p := &Profiler{
+		Timeout: defaultProbeTimeout,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("go tls disabled")
+		},
+		performRawTLSHandshake: func(
+			_ context.Context,
+			_ time.Duration,
+			_, _ string,
+			protocolVer uint16,
+			ciphers []uint16,
+			compressions []uint8,
+		) (*rawHandshakeResult, error) {
+			if len(compressions) > 0 {
+				return &rawHandshakeResult{Protocol: protocolVer, CompressionMethod: ftls.CompressionNone}, nil
+			}
+			if len(ciphers) == 0 && protocolVer == ftls.VersionSSL30 {
+				return &rawHandshakeResult{Protocol: ftls.VersionSSL30, LeafCertificate: leafSSL3}, nil
+			}
+			if len(ciphers) == 0 && protocolVer == ftls.VersionTLS12 {
+				return &rawHandshakeResult{Protocol: ftls.VersionTLS12, LeafCertificate: leafTLS12}, nil
+			}
+			return nil, &tlsAlertError{Level: 2, Description: 40}
+		},
+		performRawSSLv2Handshake: func(context.Context, time.Duration, string, string) (*rawSSLv2Result, error) {
+			return nil, &tlsAlertError{Level: 2, Description: 40}
+		},
+	}
+
+	profile, err := p.Build(context.Background(), "example.com", "443")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if profile.LeafCertificate != leafTLS12 {
+		t.Fatal("expected highest TLS version certificate (TLS 1.2) to be selected deterministically")
+	}
 }
 
 func TestBuildDefaultTimeoutAndCompressionSorting(t *testing.T) {
@@ -334,11 +399,11 @@ func TestRawProberNilResultsAndSuiteCoverage(t *testing.T) {
 		},
 	}
 
-	if _, _, _, err := p.probeVersionRaw(context.Background(), time.Second, "example.com", "443", ftls.VersionSSL20); err == nil || !strings.Contains(err.Error(), "nil sslv2 result") {
+	if _, _, _, _, err := p.probeVersionRaw(context.Background(), time.Second, "example.com", "443", ftls.VersionSSL20); err == nil || !strings.Contains(err.Error(), "nil sslv2 result") {
 		t.Fatalf("expected nil sslv2 result error, got %v", err)
 	}
 
-	if _, _, _, err := p.probeVersionRaw(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12); err == nil || !strings.Contains(err.Error(), "nil result") {
+	if _, _, _, _, err := p.probeVersionRaw(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12); err == nil || !strings.Contains(err.Error(), "nil result") {
 		t.Fatalf("expected nil result error, got %v", err)
 	}
 

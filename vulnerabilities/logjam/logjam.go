@@ -6,8 +6,8 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/internal/result"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 const (

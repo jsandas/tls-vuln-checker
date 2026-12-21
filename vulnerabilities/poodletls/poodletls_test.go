@@ -3,8 +3,8 @@ package poodletls
 import (
 	"testing"
 
-	"github.com/jsandas/tls-vuln-checker/internal/poodletest"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodleactive"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/poodletest"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodleactive"
 )
 
 type testWrapper struct{ *POODLETLS }

@@ -12,10 +12,10 @@ import (
 
 	"github.com/jsandas/starttls-go/starttls"
 
-	"github.com/jsandas/tls-vuln-checker/internal/result"
-	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodlecommon"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodlecommon"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 const (
@@ -572,7 +572,7 @@ func (p *Prober) runAppDataProbe(
 		return Behavior{}, probeTarget{}, err
 	}
 
-	if err = tlsutil.ApplyWriteDeadline(rawConn, probeCtx, defaultWriteTimeout); err != nil {
+	if err = tlsutil.ApplyWriteDeadline(probeCtx, rawConn, defaultWriteTimeout); err != nil {
 		return Behavior{}, probeTarget{}, err
 	}
 
@@ -580,7 +580,7 @@ func (p *Prober) runAppDataProbe(
 		return Behavior{}, probeTarget{}, err
 	}
 
-	if err = tlsutil.ApplyReadDeadline(rawConn, probeCtx, p.readTimeout()); err != nil {
+	if err = tlsutil.ApplyReadDeadline(probeCtx, rawConn, p.readTimeout()); err != nil {
 		return Behavior{}, probeTarget{}, err
 	}
 
@@ -700,7 +700,7 @@ func (p *Prober) runFinishedProbe(
 		return Behavior{}, probeTarget{}, err
 	}
 
-	if err = tlsutil.ApplyReadDeadline(rawConn, probeCtx, p.readTimeout()); err != nil {
+	if err = tlsutil.ApplyReadDeadline(probeCtx, rawConn, p.readTimeout()); err != nil {
 		return Behavior{}, probeTarget{}, err
 	}
 

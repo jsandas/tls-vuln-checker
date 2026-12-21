@@ -5,7 +5,7 @@ package integrationtests
 import (
 	"testing"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/clientreneg"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/clientreneg"
 )
 
 func TestClientInitiatedRenegotiation(t *testing.T) {

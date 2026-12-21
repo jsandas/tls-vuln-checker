@@ -5,7 +5,7 @@ package integrationtests
 import (
 	"testing"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/opossum"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/opossum"
 )
 
 func TestOpossum(t *testing.T) {

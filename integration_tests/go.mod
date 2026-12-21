@@ -2,11 +2,11 @@ module github.com/jsandas/tls-vuln-checker/integrationtests
 
 go 1.27.0
 
-replace github.com/jsandas/tls-vuln-checker => ../
+replace github.com/jsandas/tls-vuln-checker/v2 => ../
 
 require (
 	github.com/jsandas/tls-simulator v1.2.1
-	github.com/jsandas/tls-vuln-checker v0.0.0-00010101000000-000000000000
+	github.com/jsandas/tls-vuln-checker/v2 v2.0.0-00010101000000-000000000000
 )
 
 require (

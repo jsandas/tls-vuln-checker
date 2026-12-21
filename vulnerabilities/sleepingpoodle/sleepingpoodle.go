@@ -3,8 +3,8 @@ package sleepingpoodle
 import (
 	"context"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodleactive"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodleactive"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 // SleepingPOODLE checks for the Sleeping POODLE CBC padding oracle on TLS Finished records.

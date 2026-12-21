@@ -23,9 +23,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jsandas/tls-vuln-checker/internal/testutil"
-	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 var (

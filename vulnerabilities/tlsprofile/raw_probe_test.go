@@ -13,8 +13,8 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/internal/testutil"
-	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 )
 
 func buildSSLv2ServerHelloRecord(sessionIDHit uint8, ciphers []uint32) []byte {
@@ -285,6 +285,36 @@ func TestPerformRawTLSHandshakeEdgeCases(t *testing.T) {
 		res, err = readRawHandshakeResponse(&testutil.StubConn{Data: testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, sh13Bytes)})
 		if err != nil || res.Protocol != ftls.VersionTLS13 {
 			t.Fatalf("expected TLS 1.3 protocol override, got (%+v, %v)", res, err)
+		}
+
+		// Non-DHE SSLv3 ServerHello + Certificate captures LeafCertificate.
+		ssl3SH := &ftls.ServerHelloMsg{
+			Vers:              ftls.VersionSSL30,
+			Random:            make([]byte, 32),
+			CipherSuite:       ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
+			CompressionMethod: ftls.CompressionNone,
+		}
+		ssl3SHBytes, err := ssl3SH.Marshal()
+		if err != nil {
+			t.Fatalf("marshal SSLv3 ServerHello: %v", err)
+		}
+		certDER := testutil.GenerateSelfSignedCert(t).Certificate[0]
+		listLen := 3 + len(certDER)
+		certBody := make([]byte, 6+len(certDER))
+		certBody[0], certBody[1], certBody[2] = byte(listLen>>16), byte(listLen>>8), byte(listLen)
+		certBody[3], certBody[4], certBody[5] = byte(len(certDER)>>16), byte(len(certDER)>>8), byte(len(certDER))
+		copy(certBody[6:], certDER)
+		certMsg := make([]byte, 4+len(certBody))
+		certMsg[0] = ftls.TypeCertificate
+		certMsg[1], certMsg[2], certMsg[3] = byte(len(certBody)>>16), byte(len(certBody)>>8), byte(len(certBody))
+		copy(certMsg[4:], certBody)
+		ssl3Stream := append(
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionSSL30, ssl3SHBytes),
+			testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionSSL30, certMsg)...,
+		)
+		res, err = readRawHandshakeResponse(&testutil.StubConn{Data: ssl3Stream})
+		if err != nil || res.Protocol != ftls.VersionSSL30 || res.LeafCertificate == nil {
+			t.Fatalf("expected SSLv3 result with LeafCertificate, got (%+v, %v)", res, err)
 		}
 	})
 

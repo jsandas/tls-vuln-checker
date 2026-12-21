@@ -5,7 +5,7 @@ package integrationtests
 import (
 	"testing"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/robot"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/robot"
 )
 
 func TestROBOT(t *testing.T) {

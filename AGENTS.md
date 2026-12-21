@@ -16,7 +16,7 @@ Both commands must pass.
 ## Formatting & Imports
 
 - **gofmt**: Code must be formatted with `gofmt -s` (checked by `make fmt-check`; fix with `make fmt`).
-- **goimports**: Enabled in `.golangci.yml` with local prefix `github.com/jsandas/tls-vuln-checker`.
+- **goimports**: Enabled in `.golangci.yml` with local prefix `github.com/jsandas/tls-vuln-checker/v2`.
 
 ## Linters Enabled (`golangci-lint`)
 
@@ -44,7 +44,7 @@ When writing code for this project:
 
 1. **Error Handling**: Check and handle errors and type assertions explicitly
 2. **Static Analysis**: Keep code clean under `govet`, `ineffassign`, `staticcheck`, `unused`, and `revive`
-3. **Formatting & Imports**: Run `gofmt -s` and group local imports under `github.com/jsandas/tls-vuln-checker`
+3. **Formatting & Imports**: Run `gofmt -s` and group local imports under `github.com/jsandas/tls-vuln-checker/v2`
 4. **Module Hygiene**: Keep `go.mod` and `go.sum` tidy (`go mod tidy`)
 5. **Security**: Address `gosec` findings and justify any intentional scanner exceptions
 

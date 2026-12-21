@@ -6,7 +6,7 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/jsandas/tls-vuln-checker
+        - github.com/jsandas/tls-vuln-checker/v2
 
 linters:
   enable:

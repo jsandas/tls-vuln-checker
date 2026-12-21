@@ -7,6 +7,4 @@ const (
 	Vulnerable = "yes"
 	// Error indicates the check could not complete due to an error.
 	Error = "error"
-	// NotApplicable indicates the check does not apply to the target configuration.
-	NotApplicable = "n/a"
 )

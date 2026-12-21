@@ -3,88 +3,79 @@
 package integrationtests
 
 import (
+	"context"
 	"testing"
+	"time"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/ccs"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/ccs"
 )
 
-// ccsCase describes a single CCS injection integration test scenario.
 type ccsCase struct {
-	name     string
-	host     string
-	port     string
+	endpoint testEndpoint
 	expected string
-	// reason documents why this (OpenSSL, TLS config) combination produces this result.
-	reason string
+	reason   string
 }
 
 func TestCCSInjection(t *testing.T) {
 	cases := []ccsCase{
 		{
-			name:     "patched_openssl_tls12_tls13",
-			host:     "127.0.0.1",
-			port:     "443",
+			endpoint: epPatchedTLS12TLS13,
 			expected: "no",
-			reason:   "OpenSSL 3.5.7 is patched; TLS 1.0 disabled so probe receives a fatal alert during handshake",
+			reason:   "OpenSSL 3.5.7 is patched and rejects premature CCS with a fatal alert",
 		},
 		{
-			name:     "patched_openssl_tls12_only",
-			host:     "127.0.0.1",
-			port:     "1443",
+			endpoint: epPatchedTLS12Only,
 			expected: "no",
-			reason:   "OpenSSL 3.5.7 is patched; TLS 1.2-only server rejects the TLS 1.0 ClientHello with a fatal alert",
+			reason:   "OpenSSL 3.5.7 is patched and rejects premature CCS on TLS 1.2",
 		},
 		{
-			name:     "patched_openssl_tls10_plus",
-			host:     "127.0.0.1",
-			port:     "2443",
+			endpoint: epPatchedTLS10Plus,
 			expected: "no",
-			reason:   "OpenSSL 3.5.7 is patched; TLS 1.0 accepted but server correctly rejects the premature CCS with a fatal alert",
+			reason:   "OpenSSL 3.5.7 is patched and rejects premature CCS across TLS 1.0–1.2",
 		},
 		{
-			name:     "vulnerable_openssl_tls12_only",
-			host:     "127.0.0.1",
-			port:     "3443",
-			expected: "no",
-			reason:   "OpenSSL 1.0.1f is vulnerable but TLS 1.0 is disabled; CVE-2014-0224 requires TLS ≤ 1.1 so the server cannot be exploited via this path",
-		},
-		{
-			name:     "vulnerable_openssl_tls10_plus",
-			host:     "127.0.0.1",
-			port:     "4443",
+			endpoint: epVulnTLS12Only,
 			expected: "yes",
-			reason:   "OpenSSL 1.0.1f with TLS 1.0 enabled silently accepts the premature CCS and switches cipher state",
+			reason:   "OpenSSL 1.0.1f is vulnerable to CVE-2014-0224 on TLS 1.2 as well as TLS 1.0/1.1",
 		},
 		{
-			name:     "vulnerable_openssl_sslv2_tls12",
-			host:     "127.0.0.1",
-			port:     "5443",
+			endpoint: epVulnTLS10Plus,
 			expected: "yes",
-			reason:   "OpenSSL 1.0.1f with broad protocol range including TLS 1.0 is exploitable",
+			reason:   "OpenSSL 1.0.1f with TLS 1.0–1.2 enabled silently accepts the premature CCS",
+		},
+		{
+			endpoint: epVulnSSLv2TLS12,
+			expected: "yes",
+			reason:   "OpenSSL 1.0.1f with broad protocol range is exploitable",
+		},
+		{
+			endpoint: epPostfixSMTP,
+			expected: "no",
+			reason:   "Postfix 2.11.0 SMTP STARTTLS runs Ubuntu-patched OpenSSL 1.0.1f-1ubuntu2.27 (CVE-2014-0224 backported)",
+		},
+		{
+			endpoint: epPostfixSubmission,
+			expected: "no",
+			reason:   "Postfix 2.11.0 submission STARTTLS runs Ubuntu-patched OpenSSL 1.0.1f-1ubuntu2.27 (CVE-2014-0224 backported)",
 		},
 	}
 
 	for _, tc := range cases {
 		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.endpoint.name, func(t *testing.T) {
 			t.Parallel()
 			t.Logf("scenario: %s", tc.reason)
 
-			host := envDefault("CCS_"+tc.name+"_HOST", tc.host)
-			port := envDefault("CCS_"+tc.name+"_PORT", tc.port)
+			profile := profileForEndpoint(t, tc.endpoint)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
 
-			waitForTCP(t, host, port)
-
-			var result ccs.CCSInjection
-
-			if err := result.Check(host, port); err != nil {
+			var check ccs.CCSInjection
+			if err := check.CheckWithProfile(ctx, profile); err != nil {
 				t.Fatalf("CCS check returned unexpected error: %v", err)
 			}
 
-			if result.Vulnerable != tc.expected {
-				t.Errorf("expected vulnerable=%s, got vulnerable=%s\n  scenario: %s",
-					tc.expected, result.Vulnerable, tc.reason)
-			}
+			assertVuln(t, tc.endpoint.name, check.Vulnerable, tc.expected, tc.reason)
 		})
 	}
 }

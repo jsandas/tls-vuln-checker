@@ -5,7 +5,7 @@ package integrationtests
 import (
 	"testing"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/ticketbleed"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/ticketbleed"
 )
 
 func TestTicketbleed(t *testing.T) {

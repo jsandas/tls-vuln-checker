@@ -5,13 +5,13 @@ package integrationtests
 import (
 	"testing"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/beast"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/crime"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/drown"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/freak"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/logjam"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodlessl"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/rc4"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/beast"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/crime"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/drown"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/freak"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/logjam"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodlessl"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/rc4"
 )
 
 type supportCase struct {

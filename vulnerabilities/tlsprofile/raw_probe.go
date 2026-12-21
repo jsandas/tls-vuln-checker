@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,7 +16,7 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 )
 
 const (
@@ -44,6 +45,7 @@ type rawHandshakeResult struct {
 	CompressionMethod uint8
 	DHPrimeBits       int
 	ServerHello       *ftls.ServerHelloMsg
+	LeafCertificate   *x509.Certificate
 }
 
 type rawSSLv2Result struct {
@@ -118,7 +120,7 @@ func (p *Profiler) performRawTLSHandshakeDefault(
 		return nil, fmt.Errorf("starttls: %w", err)
 	}
 
-	if err = tlsutil.ApplyContextDeadline(conn, probeCtx); err != nil {
+	if err = tlsutil.ApplyContextDeadline(probeCtx, conn); err != nil {
 		return nil, err
 	}
 
@@ -201,14 +203,29 @@ func buildRawClientHelloRecord(
 }
 
 func readRawHandshakeResponse(conn net.Conn) (*rawHandshakeResult, error) {
-	var (
-		handshakeBuf []byte
-		result       *rawHandshakeResult
-	)
+	hr := tlsutil.NewHandshakeReader(conn)
+	var result *rawHandshakeResult
 
 	for {
-		recType, _, payload, err := tlsutil.ReadTLSRecord(conn)
+		msg, err := hr.Next()
 		if err != nil {
+			var alertErr *tlsutil.AlertError
+			if errors.As(err, &alertErr) {
+				if alertErr.Malformed {
+					if result != nil {
+						return result, nil
+					}
+
+					return nil, fmt.Errorf("tls alert with malformed payload length %d", alertErr.PayloadLen)
+				}
+
+				if alertErr.Level == tlsutil.AlertLevelFatal || result == nil {
+					return nil, &tlsAlertError{Level: alertErr.Level, Description: alertErr.Description}
+				}
+
+				continue
+			}
+
 			if result != nil && tlsutil.IsClosedOrTimeout(err) {
 				return result, nil
 			}
@@ -216,75 +233,51 @@ func readRawHandshakeResponse(conn net.Conn) (*rawHandshakeResult, error) {
 			return nil, err
 		}
 
-		if recType == tlsutil.RecordTypeAlert {
-			if len(payload) == 2 {
-				level := payload[0]
-				desc := payload[1]
-				if level == tlsutil.AlertLevelFatal || result == nil {
-					return nil, &tlsAlertError{Level: level, Description: desc}
-				}
-
-				continue
+		switch msg.Type {
+		case ftls.TypeServerHello:
+			sh := &ftls.ServerHelloMsg{}
+			if !sh.Unmarshal(msg.Raw) {
+				return nil, errors.New("failed to unmarshal ServerHello")
 			}
 
+			protocol := sh.Vers
+			if sh.SupportedVersion != 0 {
+				protocol = sh.SupportedVersion
+			}
+
+			result = &rawHandshakeResult{
+				Protocol:          protocol,
+				Cipher:            sh.CipherSuite,
+				CompressionMethod: sh.CompressionMethod,
+				ServerHello:       sh,
+			}
+
+			// In TLS 1.3 the Certificate message is encrypted.
+			if protocol == ftls.VersionTLS13 {
+				return result, nil
+			}
+		case ftls.TypeCertificate:
+			if result != nil && result.LeafCertificate == nil {
+				if cert, certErr := tlsutil.ExtractLeafCertificate(msg.Body); certErr == nil {
+					result.LeafCertificate = cert
+				}
+
+				if !isDHESuite(result.Cipher) && result.LeafCertificate != nil {
+					return result, nil
+				}
+			}
+		case ftls.TypeServerKeyExchange:
+			if result != nil && isDHESuite(result.Cipher) {
+				if bits := parseDHPrimeBits(msg.Body); bits > 0 {
+					result.DHPrimeBits = bits
+				}
+			}
+		case ftls.TypeServerHelloDone:
 			if result != nil {
 				return result, nil
 			}
 
-			return nil, fmt.Errorf("tls alert with malformed payload length %d", len(payload))
-		}
-
-		if recType != tlsutil.RecordTypeHandshake {
-			continue
-		}
-
-		handshakeBuf = append(handshakeBuf, payload...)
-		for len(handshakeBuf) >= 4 {
-			msgType := handshakeBuf[0]
-			msgLen := int(handshakeBuf[1])<<16 | int(handshakeBuf[2])<<8 | int(handshakeBuf[3])
-			if 4+msgLen > len(handshakeBuf) {
-				break
-			}
-
-			msg := handshakeBuf[:4+msgLen]
-			msgBody := handshakeBuf[4 : 4+msgLen]
-			handshakeBuf = handshakeBuf[4+msgLen:]
-
-			switch msgType {
-			case ftls.TypeServerHello:
-				sh := &ftls.ServerHelloMsg{}
-				if !sh.Unmarshal(msg) {
-					return nil, errors.New("failed to unmarshal ServerHello")
-				}
-
-				protocol := sh.Vers
-				if sh.SupportedVersion != 0 {
-					protocol = sh.SupportedVersion
-				}
-
-				result = &rawHandshakeResult{
-					Protocol:          protocol,
-					Cipher:            sh.CipherSuite,
-					CompressionMethod: sh.CompressionMethod,
-					ServerHello:       sh,
-				}
-
-				if !isDHESuite(sh.CipherSuite) {
-					return result, nil
-				}
-			case ftls.TypeServerKeyExchange:
-				if result != nil && isDHESuite(result.Cipher) {
-					if bits := parseDHPrimeBits(msgBody); bits > 0 {
-						result.DHPrimeBits = bits
-					}
-				}
-			case ftls.TypeServerHelloDone:
-				if result != nil {
-					return result, nil
-				}
-
-				return nil, errors.New("received ServerHelloDone before ServerHello")
-			}
+			return nil, errors.New("received ServerHelloDone before ServerHello")
 		}
 	}
 }
@@ -347,7 +340,7 @@ func (p *Profiler) performRawSSLv2HandshakeDefault(
 		return nil, fmt.Errorf("starttls: %w", err)
 	}
 
-	if err = tlsutil.ApplyContextDeadline(conn, probeCtx); err != nil {
+	if err = tlsutil.ApplyContextDeadline(probeCtx, conn); err != nil {
 		return nil, err
 	}
 
