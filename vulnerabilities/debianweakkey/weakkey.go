@@ -370,6 +370,9 @@ func (w *DebianWeakKey) blacklistFS() fs.FS {
 	return os.DirFS(defaultBlacklistPath)
 }
 
+// lookupBlacklist searches the blacklist.RSA-<size> file for target. The files
+// shipped by openssl-blacklist are sorted with fixed-width lines, which enables
+// a binary search; unsorted or irregular files fall back to a linear scan.
 func (w *DebianWeakKey) lookupBlacklist(keySize int, target string) (bool, error) {
 	filename := "blacklist.RSA-" + strconv.Itoa(keySize)
 	f, err := w.blacklistFS().Open(filename)

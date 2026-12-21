@@ -40,7 +40,12 @@ const (
 	handshakeTypeClientHello uint8 = 0x01
 	handshakeTypeServerHello uint8 = 0x02
 	maxHandshakeMessageLen         = 1 << 20
-	maxNonHandshakeRecords         = 32
+
+	// maxHandshakeLen is the largest value representable in the 3-byte handshake length field.
+	maxHandshakeLen = 0x00ffffff
+	// helloVersionRandomLen is the ClientHello/ServerHello legacy_version (2) + random (32) length.
+	helloVersionRandomLen  = 34
+	maxNonHandshakeRecords = 32
 )
 
 // ServerNameFromHost returns host for SNI, or an empty string when host is an IP literal.
@@ -362,10 +367,10 @@ func AppendClientHelloExtension(clientHello []byte, extType uint16, extData []by
 
 	pos := 4
 	// legacy_version (2) + random (32)
-	if pos+34 > len(clientHello) {
+	if pos+helloVersionRandomLen > len(clientHello) {
 		return nil, errors.New("ClientHello truncated before session_id")
 	}
-	pos += 34
+	pos += helloVersionRandomLen
 
 	// session_id
 	if pos+1 > len(clientHello) {
@@ -418,7 +423,7 @@ func AppendClientHelloExtension(clientHello []byte, extType uint16, extData []by
 		if newExt > math.MaxUint16 {
 			return nil, fmt.Errorf("tls extensions block too large: %d bytes", newExt)
 		}
-		if newHSLen > 0x00ffffff {
+		if newHSLen > maxHandshakeLen {
 			return nil, fmt.Errorf("tls handshake message too large: %d bytes", newHSLen)
 		}
 
@@ -444,7 +449,7 @@ func AppendClientHelloExtension(clientHello []byte, extType uint16, extData []by
 		if newExt > math.MaxUint16 {
 			return nil, fmt.Errorf("tls extensions block too large: %d bytes", newExt)
 		}
-		if newHSLen > 0x00ffffff {
+		if newHSLen > maxHandshakeLen {
 			return nil, fmt.Errorf("tls handshake message too large: %d bytes", newHSLen)
 		}
 
@@ -457,9 +462,9 @@ func AppendClientHelloExtension(clientHello []byte, extType uint16, extData []by
 		copy(out[extOff+4:], extData)
 	}
 
-	out[1] = byte(newHSLen >> 16) // #nosec G115 -- checked against 0x00ffffff above.
-	out[2] = byte(newHSLen >> 8)  // #nosec G115 -- checked against 0x00ffffff above.
-	out[3] = byte(newHSLen)       // #nosec G115 -- checked against 0x00ffffff above.
+	out[1] = byte(newHSLen >> 16) // #nosec G115 -- checked against maxHandshakeLen above.
+	out[2] = byte(newHSLen >> 8)  // #nosec G115 -- checked against maxHandshakeLen above.
+	out[3] = byte(newHSLen)       // #nosec G115 -- checked against maxHandshakeLen above.
 
 	return out, nil
 }
@@ -489,10 +494,10 @@ func ParseServerHelloHeartbeatMode(serverHelloRaw []byte) (uint8, bool, error) {
 
 	body := serverHelloRaw[4:]
 	// server_version (2) + random (32)
-	if len(body) < 34 {
+	if len(body) < helloVersionRandomLen {
 		return 0, false, errors.New("ServerHello truncated before session_id")
 	}
-	pos := 34
+	pos := helloVersionRandomLen
 
 	// session_id
 	if pos+1 > len(body) {
