@@ -115,7 +115,7 @@ func clampedDeadline(ctx context.Context, fallback time.Duration) time.Time {
 }
 
 // ApplyContextDeadline sets conn's deadline to ctx's deadline when present.
-func ApplyContextDeadline(conn net.Conn, ctx context.Context) error {
+func ApplyContextDeadline(ctx context.Context, conn net.Conn) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		return conn.SetDeadline(deadline)
 	}
@@ -124,7 +124,7 @@ func ApplyContextDeadline(conn net.Conn, ctx context.Context) error {
 }
 
 // ResetReadDeadline clears conn's per-operation read deadline, preserving ctx's deadline if set.
-func ResetReadDeadline(conn net.Conn, ctx context.Context) error {
+func ResetReadDeadline(ctx context.Context, conn net.Conn) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		return conn.SetReadDeadline(deadline)
 	}
@@ -133,17 +133,17 @@ func ResetReadDeadline(conn net.Conn, ctx context.Context) error {
 }
 
 // ApplyDeadline sets conn's read/write deadline to the earlier of now+fallback and ctx.Deadline().
-func ApplyDeadline(conn net.Conn, ctx context.Context, fallback time.Duration) error {
+func ApplyDeadline(ctx context.Context, conn net.Conn, fallback time.Duration) error {
 	return conn.SetDeadline(clampedDeadline(ctx, fallback))
 }
 
 // ApplyReadDeadline sets conn's read deadline to the earlier of now+fallback and ctx.Deadline().
-func ApplyReadDeadline(conn net.Conn, ctx context.Context, fallback time.Duration) error {
+func ApplyReadDeadline(ctx context.Context, conn net.Conn, fallback time.Duration) error {
 	return conn.SetReadDeadline(clampedDeadline(ctx, fallback))
 }
 
 // ApplyWriteDeadline sets conn's write deadline to the earlier of now+fallback and ctx.Deadline().
-func ApplyWriteDeadline(conn net.Conn, ctx context.Context, fallback time.Duration) error {
+func ApplyWriteDeadline(ctx context.Context, conn net.Conn, fallback time.Duration) error {
 	return conn.SetWriteDeadline(clampedDeadline(ctx, fallback))
 }
 
@@ -204,7 +204,7 @@ func DialAndStartTLS(
 		return nil, err
 	}
 
-	if err = ApplyContextDeadline(conn, ctx); err != nil {
+	if err = ApplyContextDeadline(ctx, conn); err != nil {
 		_ = conn.Close()
 
 		return nil, err
@@ -216,7 +216,7 @@ func DialAndStartTLS(
 		return nil, fmt.Errorf("starttls: %w", err)
 	}
 
-	if err = ApplyContextDeadline(conn, ctx); err != nil {
+	if err = ApplyContextDeadline(ctx, conn); err != nil {
 		_ = conn.Close()
 
 		return nil, err

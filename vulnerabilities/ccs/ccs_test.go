@@ -642,14 +642,28 @@ func TestCCSAdditionalCoverage(t *testing.T) {
 			t.Fatalf("expected not vulnerable on closed CCS2 write after warning, got (%s, %v)", got, err)
 		}
 
-		// CCS #2 non-closed write error -> Vulnerable.
+		// CCS #2 non-closed write error -> Error (not a vulnerability signal).
 		cWr2Other := &ccsScriptConn{
 			StubConn:     testutil.StubConn{Data: warnAlert},
 			failWriteAt:  2,
 			failWriteErr: boom,
 		}
-		if got, err := runCCSStepMachine(ctx, cWr2Other, ftls.VersionTLS12); err != nil || got != result.Vulnerable {
-			t.Fatalf("expected vulnerable on non-closed CCS2 write error, got (%s, %v)", got, err)
+		if got, err := runCCSStepMachine(ctx, cWr2Other, ftls.VersionTLS12); !errors.Is(err, boom) || got != result.Error {
+			t.Fatalf("expected error on non-closed CCS2 write error, got (%s, %v)", got, err)
+		}
+
+		// Non-timeout, non-closed read error after CCS #1 -> Error.
+		cRd1Other := &testutil.StubConn{ReadErr: boom}
+		if got, err := runCCSStepMachine(ctx, cRd1Other, ftls.VersionTLS12); !errors.Is(err, boom) || got != result.Error {
+			t.Fatalf("expected error on non-timeout CCS1 read error, got (%s, %v)", got, err)
+		}
+
+		// Expired context must never be reported as vulnerable.
+		expired, cancelExpired := context.WithCancel(context.Background())
+		cancelExpired()
+		cRd2Expired := &testutil.StubConn{Chunks: []testutil.ReadChunk{{Err: testutil.TimeoutErr{}}, {Err: testutil.TimeoutErr{}}}}
+		if got, err := runCCSStepMachine(expired, cRd2Expired, ftls.VersionTLS12); !errors.Is(err, context.Canceled) || got != result.Error {
+			t.Fatalf("expected error on cancelled context, got (%s, %v)", got, err)
 		}
 
 		// SetReadDeadline error after CCS #2.

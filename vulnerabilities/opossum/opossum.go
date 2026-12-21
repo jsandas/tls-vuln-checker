@@ -112,7 +112,7 @@ func (o *Opossum) checkSMTP(ctx context.Context, host, port string) error {
 	}
 	defer conn.Close()
 
-	if err = tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(ctx, conn, 2*time.Second); err != nil {
 		o.Vulnerable = result.Error
 
 		return err
@@ -190,7 +190,7 @@ func (o *Opossum) checkSTARTTLSDesync(ctx context.Context, host, port string, sp
 	}
 	defer conn.Close()
 
-	if err = tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(ctx, conn, 2*time.Second); err != nil {
 		o.Vulnerable = result.Error
 
 		return err
@@ -251,7 +251,7 @@ func (o *Opossum) runSTARTTLSPipelineProbe(
 		return nil
 	}
 
-	if err = tlsutil.ApplyDeadline(tlsConn, ctx, postTLSReadTimeout); err != nil {
+	if err = tlsutil.ApplyDeadline(ctx, tlsConn, postTLSReadTimeout); err != nil {
 		o.Vulnerable = result.NotVulnerable
 
 		return nil
@@ -353,7 +353,7 @@ func (o *Opossum) tryHTTPUpgrade(
 		return 0, nil, nil, false, err
 	}
 
-	if err = tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(ctx, conn, 2*time.Second); err != nil {
 		_ = conn.Close()
 
 		return 0, nil, nil, false, err

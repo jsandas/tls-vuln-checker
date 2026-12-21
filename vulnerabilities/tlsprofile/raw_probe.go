@@ -120,7 +120,7 @@ func (p *Profiler) performRawTLSHandshakeDefault(
 		return nil, fmt.Errorf("starttls: %w", err)
 	}
 
-	if err = tlsutil.ApplyContextDeadline(conn, probeCtx); err != nil {
+	if err = tlsutil.ApplyContextDeadline(probeCtx, conn); err != nil {
 		return nil, err
 	}
 
@@ -340,7 +340,7 @@ func (p *Profiler) performRawSSLv2HandshakeDefault(
 		return nil, fmt.Errorf("starttls: %w", err)
 	}
 
-	if err = tlsutil.ApplyContextDeadline(conn, probeCtx); err != nil {
+	if err = tlsutil.ApplyContextDeadline(probeCtx, conn); err != nil {
 		return nil, err
 	}
 

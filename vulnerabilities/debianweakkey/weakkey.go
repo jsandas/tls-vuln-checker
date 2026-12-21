@@ -87,14 +87,20 @@ func (w *DebianWeakKey) reset() {
 	w.KeySize = 0
 }
 
+// fail resets w and marks the result as an error.
+func (w *DebianWeakKey) fail() {
+	w.reset()
+	w.Vulnerable = result.Error
+	w.Signal = signalNone
+}
+
 // CheckPublicKey checks pub against the Debian weak-key blacklists without
 // requiring any network connection.
 func (w *DebianWeakKey) CheckPublicKey(pub crypto.PublicKey) error {
 	w.reset()
 
 	if pub == nil {
-		w.Vulnerable = result.Error
-		w.Signal = signalNone
+		w.fail()
 
 		return errors.New("public key is nil")
 	}
@@ -102,8 +108,7 @@ func (w *DebianWeakKey) CheckPublicKey(pub crypto.PublicKey) error {
 	switch key := pub.(type) {
 	case *rsa.PublicKey:
 		if key == nil || key.N == nil {
-			w.Vulnerable = result.Error
-			w.Signal = signalNone
+			w.fail()
 
 			return errors.New("RSA public key modulus is nil")
 		}
@@ -125,8 +130,7 @@ func (w *DebianWeakKey) CheckPublicKey(pub crypto.PublicKey) error {
 
 		matched, err := w.lookupBlacklist(w.KeySize, target)
 		if err != nil {
-			w.Vulnerable = result.Error
-			w.Signal = signalNone
+			w.fail()
 
 			return err
 		}
@@ -145,8 +149,8 @@ func (w *DebianWeakKey) CheckPublicKey(pub crypto.PublicKey) error {
 
 	case *ecdsa.PublicKey:
 		w.KeyType = "ECDSA"
-		if key != nil && key.Curve != nil && key.Params() != nil {
-			w.KeySize = key.Params().BitSize
+		if key != nil && key.Curve != nil {
+			w.KeySize = key.Curve.Params().BitSize
 		}
 		w.Vulnerable = result.NotVulnerable
 		w.Signal = signalNonRSAKey
@@ -180,9 +184,7 @@ func (w *DebianWeakKey) CheckPublicKey(pub crypto.PublicKey) error {
 // CheckCertificate checks cert's public key against the Debian weak-key blacklists.
 func (w *DebianWeakKey) CheckCertificate(cert *x509.Certificate) error {
 	if cert == nil {
-		w.reset()
-		w.Vulnerable = result.Error
-		w.Signal = signalNone
+		w.fail()
 
 		return errors.New("certificate is nil")
 	}
@@ -194,18 +196,14 @@ func (w *DebianWeakKey) CheckCertificate(cert *x509.Certificate) error {
 // extra network round-trips.
 func (w *DebianWeakKey) CheckWithProfile(profile *tlsprofile.Profile) error {
 	if profile == nil {
-		w.reset()
-		w.Vulnerable = result.Error
-		w.Signal = signalNone
+		w.fail()
 
 		return errors.New("TLS profile is nil")
 	}
 
 	pub := profile.PublicKey()
 	if pub == nil {
-		w.reset()
-		w.Vulnerable = result.Error
-		w.Signal = signalNone
+		w.fail()
 
 		return errors.New("TLS profile does not contain a leaf certificate")
 	}
@@ -227,9 +225,7 @@ func (w *DebianWeakKey) CheckContext(ctx context.Context, host, port string) err
 	if w.ProfileBuilder != nil {
 		profile, err := w.ProfileBuilder(ctx, host, port)
 		if err != nil {
-			w.reset()
-			w.Vulnerable = result.Error
-			w.Signal = signalNone
+			w.fail()
 
 			return err
 		}
@@ -238,18 +234,14 @@ func (w *DebianWeakKey) CheckContext(ctx context.Context, host, port string) err
 	}
 
 	if host == "" || port == "" {
-		w.reset()
-		w.Vulnerable = result.Error
-		w.Signal = signalNone
+		w.fail()
 
 		return errors.New("host and port are required")
 	}
 
 	cert, err := w.fetchLeafCertificate(ctx, host, port)
 	if err != nil {
-		w.reset()
-		w.Vulnerable = result.Error
-		w.Signal = signalNone
+		w.fail()
 
 		return err
 	}
@@ -294,7 +286,11 @@ func (w *DebianWeakKey) fetchLeafCertificate(ctx context.Context, host, port str
 		return cert, nil
 	}
 
-	return nil, hsErr
+	if ssl3Err == nil {
+		ssl3Err = errors.New("no certificate returned")
+	}
+
+	return nil, fmt.Errorf("tls handshake failed: %w; sslv3 fallback failed: %w", hsErr, ssl3Err)
 }
 
 func (w *DebianWeakKey) fetchLeafCertificateSSLv3(ctx context.Context, host, port string) (*x509.Certificate, error) {

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"time"
 
@@ -80,11 +81,11 @@ type Heartbleed struct {
 }
 
 func (h *Heartbleed) profileBuilderFunc() tlsprofile.BuilderFunc {
-	if h != nil && h.ProfileBuilder != nil {
+	if h.ProfileBuilder != nil {
 		return h.ProfileBuilder
 	}
 
-	if h != nil && (h.DialContext != nil || h.StartTLS != nil) {
+	if h.DialContext != nil || h.StartTLS != nil {
 		p := &tlsprofile.Profiler{
 			DialContext: h.DialContext,
 			StartTLS:    h.StartTLS,
@@ -232,7 +233,7 @@ func (h *Heartbleed) probeVersion(
 		return false, result.Error, false, err
 	}
 
-	if err = tlsutil.ApplyWriteDeadline(conn, ctx, defaultWriteTimeout); err != nil {
+	if err = tlsutil.ApplyWriteDeadline(ctx, conn, defaultWriteTimeout); err != nil {
 		return false, result.Error, false, err
 	}
 
@@ -269,7 +270,11 @@ func (h *Heartbleed) probeVersion(
 			}
 
 			mode, present, parseErr := tlsutil.ParseServerHelloHeartbeatMode(msg.Raw)
-			if parseErr == nil && present && (mode == tlsutil.HeartbeatModePeerAllowedToSend || mode == tlsutil.HeartbeatModePeerNotAllowedToSend) {
+			if parseErr != nil {
+				return false, result.Error, serverHelloSeen, fmt.Errorf("parse ServerHello heartbeat extension: %w", parseErr)
+			}
+
+			if present && (mode == tlsutil.HeartbeatModePeerAllowedToSend || mode == tlsutil.HeartbeatModePeerNotAllowedToSend) {
 				hbEnabled = true
 			}
 		} else if msg.Type == ftls.TypeServerHelloDone {
@@ -292,7 +297,7 @@ func (h *Heartbleed) probeVersion(
 		return true, result.Error, serverHelloSeen, err
 	}
 
-	if err = tlsutil.ApplyWriteDeadline(conn, ctx, defaultWriteTimeout); err != nil {
+	if err = tlsutil.ApplyWriteDeadline(ctx, conn, defaultWriteTimeout); err != nil {
 		return true, result.Error, serverHelloSeen, err
 	}
 
@@ -319,7 +324,7 @@ func readHeartbeatResponse(ctx context.Context, conn net.Conn) (string, error) {
 	skipped := 0
 
 	for {
-		if err := tlsutil.ApplyReadDeadline(conn, ctx, defaultReadTimeout); err != nil {
+		if err := tlsutil.ApplyReadDeadline(ctx, conn, defaultReadTimeout); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return result.Error, ctxErr
 			}

@@ -66,11 +66,11 @@ type CCSInjection struct {
 }
 
 func (ccs *CCSInjection) profileBuilderFunc() tlsprofile.BuilderFunc {
-	if ccs != nil && ccs.ProfileBuilder != nil {
+	if ccs.ProfileBuilder != nil {
 		return ccs.ProfileBuilder
 	}
 
-	if ccs != nil && (ccs.DialContext != nil || ccs.StartTLS != nil) {
+	if ccs.DialContext != nil || ccs.StartTLS != nil {
 		p := &tlsprofile.Profiler{
 			DialContext: ccs.DialContext,
 			StartTLS:    ccs.StartTLS,
@@ -264,7 +264,7 @@ func runCCSStepMachine(ctx context.Context, conn net.Conn, recordVersion uint16)
 		return result.Error, err
 	}
 
-	if err = tlsutil.ApplyReadDeadline(conn, ctx, ccsReadTimeout); err != nil {
+	if err = tlsutil.ApplyReadDeadline(ctx, conn, ccsReadTimeout); err != nil {
 		return result.Error, err
 	}
 
@@ -283,20 +283,30 @@ func runCCSStepMachine(ctx context.Context, conn net.Conn, recordVersion uint16)
 		}
 		// Warning-level alert: ambiguous — fall through to second probe.
 	} else {
-		if tlsutil.IsConnectionClosed(err) {
-			return result.NotVulnerable, nil
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return result.Error, ctxErr
 		}
 
-		ccs1TimedOut = true
+		switch {
+		case tlsutil.IsConnectionClosed(err):
+			return result.NotVulnerable, nil
+		case tlsutil.IsTimeoutError(err):
+			ccs1TimedOut = true
+		default:
+			return result.Error, err
+		}
 	}
 
 	// Reset per-probe read deadline before the second write while preserving ctx's deadline.
-	if err = tlsutil.ResetReadDeadline(conn, ctx); err != nil {
+	if err = tlsutil.ResetReadDeadline(ctx, conn); err != nil {
 		return result.Error, err
 	}
 
-	_, err = conn.Write(ccsMessage)
-	if err != nil {
+	if _, err = conn.Write(ccsMessage); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return result.Error, ctxErr
+		}
+
 		if tlsutil.IsConnectionClosed(err) {
 			if ccs1TimedOut {
 				return result.Vulnerable, nil
@@ -305,25 +315,34 @@ func runCCSStepMachine(ctx context.Context, conn net.Conn, recordVersion uint16)
 			return result.NotVulnerable, nil
 		}
 
-		return result.Vulnerable, nil
+		return result.Error, err
 	}
 
-	if err = tlsutil.ApplyReadDeadline(conn, ctx, ccsReadTimeout); err != nil {
+	if err = tlsutil.ApplyReadDeadline(ctx, conn, ccsReadTimeout); err != nil {
 		return result.Error, err
 	}
 
 	recType, _, body, err = tlsutil.ReadTLSRecord(conn)
 	if err != nil {
-		if tlsutil.IsConnectionClosed(err) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return result.Error, ctxErr
+		}
+
+		switch {
+		case tlsutil.IsConnectionClosed(err):
 			if ccs1TimedOut {
 				return result.Vulnerable, nil
 			}
 
 			return result.NotVulnerable, nil
+		case tlsutil.IsTimeoutError(err):
+			// Heuristic: both CCS records went unanswered, which matches a server
+			// that accepted them silently. Servers that simply ignore CCS may be
+			// misreported; this mirrors the behavior of common scanners.
+			return result.Vulnerable, nil
+		default:
+			return result.Error, err
 		}
-
-		// Timeout on CCS #2: server accepted both silently — vulnerable.
-		return result.Vulnerable, nil
 	}
 
 	if isFatalAlert(recType, body) {

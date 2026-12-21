@@ -166,7 +166,7 @@ func (c *ClientInitiatedRenegotiation) probeRenegotiation(ctx context.Context, h
 		return probeOutcome{renegotiationMode: modeNone}, err
 	}
 
-	if err = tlsutil.ApplyContextDeadline(conn, ctx); err != nil {
+	if err = tlsutil.ApplyContextDeadline(ctx, conn); err != nil {
 		return probeOutcome{renegotiationMode: modeNone}, err
 	}
 

@@ -214,7 +214,7 @@ func (r *ROBOT) probeVectorSignature(ctx context.Context, host, port string, vec
 		return "", err
 	}
 
-	if err = tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(ctx, conn, 2*time.Second); err != nil {
 		return "", err
 	}
 
@@ -226,7 +226,7 @@ func (r *ROBOT) probeVectorSignature(ctx context.Context, host, port string, vec
 		return "", err
 	}
 
-	if err = tlsutil.ApplyDeadline(conn, ctx, defaultReadTimeout); err != nil {
+	if err = tlsutil.ApplyDeadline(ctx, conn, defaultReadTimeout); err != nil {
 		return "", err
 	}
 
@@ -253,7 +253,7 @@ func (r *ROBOT) openAndReadServerHandshake(ctx context.Context, host, port strin
 		return nil, nil, err
 	}
 
-	if err = tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(ctx, conn, 2*time.Second); err != nil {
 		_ = conn.Close()
 
 		return nil, nil, err
@@ -286,7 +286,7 @@ func waitForServerHandshake(ctx context.Context, conn net.Conn) (*serverHandshak
 	)
 
 	for !serverDone {
-		if err := tlsutil.ApplyDeadline(conn, ctx, 2*time.Second); err != nil {
+		if err := tlsutil.ApplyDeadline(ctx, conn, 2*time.Second); err != nil {
 			return nil, err
 		}
 

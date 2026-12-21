@@ -207,7 +207,7 @@ func (t *Ticketbleed) probeResumption(
 		return nil, false, err
 	}
 
-	if err = tlsutil.ApplyContextDeadline(conn, ctx); err != nil {
+	if err = tlsutil.ApplyContextDeadline(ctx, conn); err != nil {
 		return nil, false, err
 	}
 

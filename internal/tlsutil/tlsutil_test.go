@@ -105,7 +105,7 @@ func TestDeadlineHelpers(t *testing.T) {
 	t.Parallel()
 
 	conn := &testutil.StubConn{}
-	if err := ApplyContextDeadline(conn, context.Background()); err != nil {
+	if err := ApplyContextDeadline(context.Background(), conn); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !conn.LastDeadline.IsZero() {
@@ -116,42 +116,42 @@ func TestDeadlineHelpers(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), short)
 	defer cancel()
 
-	if err := ApplyContextDeadline(conn, ctx); err != nil {
+	if err := ApplyContextDeadline(ctx, conn); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !conn.LastDeadline.Equal(short) {
 		t.Fatalf("expected deadline %v, got %v", short, conn.LastDeadline)
 	}
 
-	if err := ApplyDeadline(conn, ctx, 5*time.Second); err != nil {
+	if err := ApplyDeadline(ctx, conn, 5*time.Second); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !conn.LastDeadline.Equal(short) {
 		t.Fatalf("expected ApplyDeadline to clamp to ctx deadline %v, got %v", short, conn.LastDeadline)
 	}
 
-	if err := ApplyReadDeadline(conn, ctx, 5*time.Second); err != nil {
+	if err := ApplyReadDeadline(ctx, conn, 5*time.Second); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !conn.LastReadDeadline.Equal(short) {
 		t.Fatalf("expected ApplyReadDeadline to clamp to ctx deadline %v, got %v", short, conn.LastReadDeadline)
 	}
 
-	if err := ApplyWriteDeadline(conn, ctx, 5*time.Second); err != nil {
+	if err := ApplyWriteDeadline(ctx, conn, 5*time.Second); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !conn.LastWriteDeadline.Equal(short) {
 		t.Fatalf("expected ApplyWriteDeadline to clamp to ctx deadline %v, got %v", short, conn.LastWriteDeadline)
 	}
 
-	if err := ResetReadDeadline(conn, ctx); err != nil {
+	if err := ResetReadDeadline(ctx, conn); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !conn.LastReadDeadline.Equal(short) {
 		t.Fatalf("expected ResetReadDeadline to preserve ctx deadline %v, got %v", short, conn.LastReadDeadline)
 	}
 
-	if err := ResetReadDeadline(conn, context.Background()); err != nil {
+	if err := ResetReadDeadline(context.Background(), conn); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !conn.LastReadDeadline.IsZero() {
@@ -159,7 +159,7 @@ func TestDeadlineHelpers(t *testing.T) {
 	}
 
 	before := time.Now().Add(50 * time.Millisecond)
-	if err := ApplyReadDeadline(conn, context.Background(), 50*time.Millisecond); err != nil {
+	if err := ApplyReadDeadline(context.Background(), conn, 50*time.Millisecond); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if conn.LastReadDeadline.Before(before.Add(-20 * time.Millisecond)) {
