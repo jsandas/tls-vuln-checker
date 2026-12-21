@@ -3,6 +3,7 @@ package debianweakkey
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -487,4 +488,204 @@ func TestCheckWithProfileAndEndpoints(t *testing.T) {
 			t.Fatalf("expected error status, got %s", rCanceled.Vulnerable)
 		}
 	})
+}
+
+type errFS struct{ err error }
+
+func (f errFS) Open(string) (fs.File, error) { return nil, f.err }
+
+type errReadFile struct{ err error }
+
+func (f errReadFile) Stat() (fs.FileInfo, error) { return staticFileInfo{size: 0}, nil }
+func (f errReadFile) Read([]byte) (int, error)   { return 0, f.err }
+func (f errReadFile) Close() error               { return nil }
+
+type errReadFS struct{ err error }
+
+func (f errReadFS) Open(string) (fs.File, error) { return errReadFile(f), nil }
+
+type errReaderAt struct{ err error }
+
+func (r errReaderAt) ReadAt([]byte, int64) (int, error) { return 0, r.err }
+
+func TestDebianWeakKeyAdditionalCoverage(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ECDH and unknown key types", func(t *testing.T) {
+		t.Parallel()
+
+		var r DebianWeakKey
+		ecdhPriv, err := ecdh.P256().GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generate ECDH key: %v", err)
+		}
+		if err = r.CheckPublicKey(ecdhPriv.PublicKey()); err != nil {
+			t.Fatalf("CheckPublicKey ECDH failed: %v", err)
+		}
+		if r.Vulnerable != result.NotVulnerable || r.Signal != signalNonRSAKey || r.KeyType != "ECDH" {
+			t.Fatalf("unexpected ECDH result: %+v", r)
+		}
+
+		if err = r.CheckPublicKey(struct{}{}); err != nil {
+			t.Fatalf("CheckPublicKey unknown failed: %v", err)
+		}
+		if r.Vulnerable != result.NotVulnerable || r.Signal != signalNonRSAKey || r.KeyType == "" {
+			t.Fatalf("unexpected unknown key result: %+v", r)
+		}
+	})
+
+	t.Run("CheckContext ProfileBuilder success and validation", func(t *testing.T) {
+		t.Parallel()
+
+		cert := mustParseCert(t, good2048)
+		r := DebianWeakKey{
+			BlacklistFS: fstest.MapFS{
+				"blacklist.RSA-2048": &fstest.MapFile{Data: []byte("# header\n00000000000000000000\n")},
+			},
+			ProfileBuilder: func(context.Context, string, string) (*tlsprofile.Profile, error) {
+				return &tlsprofile.Profile{LeafCertificate: cert}, nil
+			},
+		}
+		if err := r.CheckContext(context.Background(), "example.com", "443"); err != nil {
+			t.Fatalf("CheckContext failed: %v", err)
+		}
+		if r.Vulnerable != result.NotVulnerable || r.Signal != signalNone {
+			t.Fatalf("unexpected result: %+v", r)
+		}
+
+		var empty DebianWeakKey
+		if err := empty.CheckContext(context.Background(), "", "443"); err == nil || empty.Vulnerable != result.Error {
+			t.Fatalf("expected error for empty host, got err=%v status=%s", err, empty.Vulnerable)
+		}
+		if err := empty.CheckContext(context.Background(), "example.com", ""); err == nil || empty.Vulnerable != result.Error {
+			t.Fatalf("expected error for empty port, got err=%v status=%s", err, empty.Vulnerable)
+		}
+	})
+
+	t.Run("SSLv3 fallback error paths", func(t *testing.T) {
+		t.Parallel()
+
+		tlsAlert := testutil.BuildTLSRecord(t, tlsutil.RecordTypeAlert, ftls.VersionTLS10, []byte{tlsutil.AlertLevelFatal, 70})
+		shdOnly := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionSSL30, []byte{ftls.TypeServerHelloDone, 0x00, 0x00, 0x00})
+
+		cases := []struct {
+			name string
+			ssl3 func() (net.Conn, error)
+		}{
+			{
+				name: "sslv3 dial error",
+				ssl3: func() (net.Conn, error) { return nil, errors.New("ssl3 dial failed") },
+			},
+			{
+				name: "sslv3 write error",
+				ssl3: func() (net.Conn, error) { return &testutil.StubConn{WriteErr: errors.New("write failed")}, nil },
+			},
+			{
+				name: "sslv3 read error",
+				ssl3: func() (net.Conn, error) { return &testutil.StubConn{ReadErr: errors.New("read failed")}, nil },
+			},
+			{
+				name: "sslv3 ServerHelloDone without Certificate",
+				ssl3: func() (net.Conn, error) { return &testutil.StubConn{Data: shdOnly}, nil },
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				calls := 0
+				r := DebianWeakKey{
+					StartTLS: testutil.NoopStartTLS,
+					DialContext: func(context.Context, string, string) (net.Conn, error) {
+						calls++
+						if calls == 1 {
+							return &testutil.StubConn{Data: tlsAlert}, nil
+						}
+						return tc.ssl3()
+					},
+				}
+				if err := r.CheckContext(context.Background(), "example.com", "443"); err == nil || r.Vulnerable != result.Error {
+					t.Fatalf("expected error, got err=%v status=%s", err, r.Vulnerable)
+				}
+			})
+		}
+
+		// Canceled context immediately after Go TLS handshake fails.
+		ctx, cancel := context.WithCancel(context.Background())
+		rCtx := DebianWeakKey{
+			StartTLS: func(context.Context, net.Conn, string) error {
+				cancel()
+				return nil
+			},
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{Data: tlsAlert}, nil
+			},
+		}
+		if err := rCtx.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("blacklist error and binary search edge cases", func(t *testing.T) {
+		t.Parallel()
+
+		cert := mustParseCert(t, weak2048)
+
+		// Non-ErrNotExist open error.
+		openErr := errors.New("permission denied")
+		r := DebianWeakKey{BlacklistFS: errFS{err: openErr}}
+		if err := r.CheckCertificate(cert); !errors.Is(err, openErr) || r.Vulnerable != result.Error {
+			t.Fatalf("expected openErr, got err=%v status=%s", err, r.Vulnerable)
+		}
+
+		// Scanner error in fallback linear scan.
+		scanErr := errors.New("read failed")
+		rScan := DebianWeakKey{BlacklistFS: errReadFS{err: scanErr}}
+		if err := rScan.CheckCertificate(cert); !errors.Is(err, scanErr) || rScan.Vulnerable != result.Error {
+			t.Fatalf("expected scanErr, got err=%v status=%s", err, rScan.Vulnerable)
+		}
+
+		// Linear fallback with blank lines, comments, and no trailing newline.
+		target := modulusHash(t, cert)
+		memFS := fstest.MapFS{
+			"blacklist.RSA-2048": &fstest.MapFile{Data: []byte("# comment\n\n" + target)},
+		}
+		rMem := DebianWeakKey{BlacklistFS: memFS}
+		if err := rMem.CheckCertificate(cert); err != nil || rMem.Vulnerable != result.Vulnerable {
+			t.Fatalf("expected vulnerable from fallback scan, got err=%v status=%s", err, rMem.Vulnerable)
+		}
+
+		// Empty / comment-only file.
+		if _, done := binarySearchBlacklist(bytes.NewReader([]byte("# only comment\n")), int64(len("# only comment\n")), target); done {
+			t.Fatal("expected done=false for comment-only file")
+		}
+
+		// Misaligned line mid-file (same total size modulo 21).
+		badMid := "# h\n" + "00000000000000000000\n" + "11111111111111111111X" + "22222222222222222222\n"
+		if _, done := binarySearchBlacklist(bytes.NewReader([]byte(badMid)), int64(len(badMid)), target); done {
+			t.Fatal("expected done=false for misaligned mid-file entry")
+		}
+
+		// ReadAt error in findBlacklistHeader and mid-search.
+		if _, _, ok := findBlacklistHeader(errReaderAt{err: errors.New("io fail")}, 100); ok {
+			t.Fatal("expected ok=false on header ReadAt error")
+		}
+		if _, done := binarySearchBlacklist(errReaderAt{err: errors.New("io fail")}, 100, target); done {
+			t.Fatal("expected done=false on ReadAt error")
+		}
+	})
+}
+
+func TestBlacklistFSEnvAndDefault(t *testing.T) {
+	t.Setenv("WEAKKEY_PATH", "../../resources/weakkeys")
+	var r DebianWeakKey
+	if r.blacklistFS() == nil {
+		t.Fatal("expected non-nil fs.FS from WEAKKEY_PATH")
+	}
+
+	t.Setenv("WEAKKEY_PATH", "")
+	if r.blacklistFS() == nil {
+		t.Fatal("expected non-nil default fs.FS")
+	}
 }

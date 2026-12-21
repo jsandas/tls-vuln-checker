@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"syscall"
@@ -226,6 +227,11 @@ func TestLockedBufferAndParseKeyLogMasterSecret(t *testing.T) {
 
 	if _, _, err := ParseKeyLogMasterSecret([]byte("CLIENT_RANDOM aa bb\n")); err == nil {
 		t.Fatal("expected error when valid CLIENT_RANDOM line is missing")
+	}
+
+	shortMS := "CLIENT_RANDOM " + hex.EncodeToString(cr) + " " + hex.EncodeToString(bytes.Repeat([]byte{0x33}, 16)) + "\n"
+	if _, _, err := ParseKeyLogMasterSecret([]byte(shortMS)); err == nil {
+		t.Fatal("expected error when master secret length is not 48 bytes")
 	}
 }
 
@@ -570,6 +576,237 @@ func TestHeartbeatExtensionHelpers(t *testing.T) {
 		badHeader := []byte{0x01, 0x00, 0x00, 0x00}
 		if _, _, err := ParseServerHelloHeartbeatMode(badHeader); err == nil {
 			t.Fatal("expected error for non-ServerHello")
+		}
+	})
+}
+
+type nthDeadlineConn struct {
+	testutil.StubConn
+	failAt int
+	calls  int
+	err    error
+}
+
+func (c *nthDeadlineConn) SetDeadline(t time.Time) error {
+	c.calls++
+	if c.calls == c.failAt {
+		return c.err
+	}
+	return c.StubConn.SetDeadline(t)
+}
+
+func TestAdditionalCoverage(t *testing.T) {
+	t.Parallel()
+
+	t.Run("AlertError formatting", func(t *testing.T) {
+		t.Parallel()
+
+		if got := (&AlertError{Level: AlertLevelFatal, Description: 0x28}).Error(); !strings.Contains(got, "0x28") {
+			t.Fatalf("unexpected alert error string: %q", got)
+		}
+		if got := (&AlertError{Malformed: true, PayloadLen: 1}).Error(); !strings.Contains(got, "malformed") {
+			t.Fatalf("unexpected malformed alert error string: %q", got)
+		}
+	})
+
+	t.Run("DialAndStartTLS defaults and second deadline failure", func(t *testing.T) {
+		t.Parallel()
+
+		// Nil dial with canceled context exercises default dialer.
+		ctxCanceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := DialAndStartTLS(ctxCanceled, nil, nil, "127.0.0.1", "443"); err == nil {
+			t.Fatal("expected error for canceled context with default dialer")
+		}
+
+		// Nil startTLS with port 443 succeeds via no-op default STARTTLS.
+		stub := &testutil.StubConn{}
+		conn, err := DialAndStartTLS(
+			context.Background(),
+			func(context.Context, string, string) (net.Conn, error) { return stub, nil },
+			nil,
+			"example.com",
+			"443",
+		)
+		if err != nil || conn != stub {
+			t.Fatalf("expected success with default startTLS on 443, got (%v, %v)", conn, err)
+		}
+
+		// Second ApplyContextDeadline failure after startTLS succeeds.
+		dlErr := errors.New("second deadline boom")
+		dc := &nthDeadlineConn{failAt: 2, err: dlErr}
+		ctx, cancel2 := context.WithDeadline(context.Background(), time.Now().Add(time.Second))
+		defer cancel2()
+		if _, err := DialAndStartTLS(
+			ctx,
+			func(context.Context, string, string) (net.Conn, error) { return dc, nil },
+			testutil.NoopStartTLS,
+			"example.com",
+			"443",
+		); !errors.Is(err, dlErr) {
+			t.Fatalf("expected %v, got %v", dlErr, err)
+		}
+	})
+
+	t.Run("HandshakeReader read error and IsConnectionClosed wrapped error", func(t *testing.T) {
+		t.Parallel()
+
+		readErr := errors.New("underlying read error")
+		if _, err := NewHandshakeReader(&testutil.StubConn{ReadErr: readErr}).Next(); !errors.Is(err, readErr) {
+			t.Fatalf("expected %v, got %v", readErr, err)
+		}
+
+		if !IsConnectionClosed(&net.OpError{Op: "read", Net: "tcp", Err: syscall.EPIPE}) {
+			t.Fatal("expected wrapped EPIPE to be reported as closed")
+		}
+	})
+
+	t.Run("AppendClientHelloExtension error branches", func(t *testing.T) {
+		t.Parallel()
+
+		makeCH := func(body []byte) []byte {
+			msg := make([]byte, 4+len(body))
+			msg[0] = handshakeTypeClientHello
+			msg[1] = byte(len(body) >> 16)
+			msg[2] = byte(len(body) >> 8)
+			msg[3] = byte(len(body))
+			copy(msg[4:], body)
+			return msg
+		}
+
+		// Handshake length mismatch.
+		if _, err := AppendClientHelloExtension([]byte{0x01, 0x00, 0x00, 0x05, 0x03, 0x03}, ExtensionHeartbeat, []byte{1}); err == nil {
+			t.Fatal("expected handshake length mismatch error")
+		}
+
+		// Truncated before session_id (missing random).
+		if _, err := AppendClientHelloExtension(makeCH([]byte{0x03, 0x03}), ExtensionHeartbeat, []byte{1}); err == nil {
+			t.Fatal("expected truncation before session_id")
+		}
+
+		// Truncated at session_id length.
+		verRand := append([]byte{0x03, 0x03}, make([]byte, 32)...)
+		if _, err := AppendClientHelloExtension(makeCH(verRand), ExtensionHeartbeat, []byte{1}); err == nil {
+			t.Fatal("expected truncation at session_id length")
+		}
+
+		// Truncated in session_id.
+		if _, err := AppendClientHelloExtension(makeCH(append(append([]byte(nil), verRand...), 0x05, 0x01)), ExtensionHeartbeat, []byte{1}); err == nil {
+			t.Fatal("expected truncation in session_id")
+		}
+
+		// Truncated at cipher_suites length.
+		baseSID := append(append([]byte(nil), verRand...), 0x00)
+		if _, err := AppendClientHelloExtension(makeCH(baseSID), ExtensionHeartbeat, []byte{1}); err == nil {
+			t.Fatal("expected truncation at cipher_suites length")
+		}
+
+		// Truncated in cipher_suites.
+		if _, err := AppendClientHelloExtension(makeCH(append(append([]byte(nil), baseSID...), 0x00, 0x04, 0x00)), ExtensionHeartbeat, []byte{1}); err == nil {
+			t.Fatal("expected truncation in cipher_suites")
+		}
+
+		// Truncated at compression_methods length.
+		baseCS := append(append([]byte(nil), baseSID...), 0x00, 0x02, 0x00, 0x2f)
+		if _, err := AppendClientHelloExtension(makeCH(baseCS), ExtensionHeartbeat, []byte{1}); err == nil {
+			t.Fatal("expected truncation at compression_methods length")
+		}
+
+		// Truncated in compression_methods.
+		if _, err := AppendClientHelloExtension(makeCH(append(append([]byte(nil), baseCS...), 0x03, 0x00)), ExtensionHeartbeat, []byte{1}); err == nil {
+			t.Fatal("expected truncation in compression_methods")
+		}
+
+		// Valid ClientHello without extensions.
+		baseComp := append(append([]byte(nil), baseCS...), 0x01, 0x00)
+		validNoExt := makeCH(baseComp)
+
+		// Oversized extension data (> math.MaxUint16).
+		if _, err := AppendClientHelloExtension(validNoExt, 0x0001, make([]byte, math.MaxUint16+1)); err == nil {
+			t.Fatal("expected error for oversized extData")
+		}
+
+		// Trailing 1-byte extensions length.
+		if _, err := AppendClientHelloExtension(makeCH(append(append([]byte(nil), baseComp...), 0x00)), ExtensionHeartbeat, []byte{1}); err == nil {
+			t.Fatal("expected truncation at extensions length")
+		}
+
+		// Extensions length mismatch.
+		if _, err := AppendClientHelloExtension(makeCH(append(append([]byte(nil), baseComp...), 0x00, 0x10, 0x00)), ExtensionHeartbeat, []byte{1}); err == nil {
+			t.Fatal("expected extensions length mismatch")
+		}
+
+		// Extensions block overflow when adding to no-ext ClientHello.
+		if _, err := AppendClientHelloExtension(validNoExt, 0x0001, make([]byte, math.MaxUint16-2)); err == nil {
+			t.Fatal("expected extensions block overflow (no-ext)")
+		}
+
+		// Extensions block overflow when adding to existing extensions block.
+		existingExt := makeCH(append(append([]byte(nil), baseComp...), 0x00, 0x05, 0xff, 0x01, 0x00, 0x01, 0x00))
+		if _, err := AppendClientHelloExtension(existingExt, 0x0001, make([]byte, math.MaxUint16-5)); err == nil {
+			t.Fatal("expected extensions block overflow (existing ext)")
+		}
+	})
+
+	t.Run("ParseServerHelloHeartbeatMode error branches", func(t *testing.T) {
+		t.Parallel()
+
+		makeSH := func(body []byte) []byte {
+			msg := make([]byte, 4+len(body))
+			msg[0] = handshakeTypeServerHello
+			msg[1] = byte(len(body) >> 16)
+			msg[2] = byte(len(body) >> 8)
+			msg[3] = byte(len(body))
+			copy(msg[4:], body)
+			return msg
+		}
+
+		// Handshake length mismatch.
+		if _, _, err := ParseServerHelloHeartbeatMode([]byte{0x02, 0x00, 0x00, 0x05, 0x03, 0x03}); err == nil {
+			t.Fatal("expected handshake length mismatch")
+		}
+
+		// Truncated before session_id.
+		if _, _, err := ParseServerHelloHeartbeatMode(makeSH([]byte{0x03, 0x03})); err == nil {
+			t.Fatal("expected truncation before session_id")
+		}
+
+		// Truncated at session_id length.
+		verRand := append([]byte{0x03, 0x03}, make([]byte, 32)...)
+		if _, _, err := ParseServerHelloHeartbeatMode(makeSH(verRand)); err == nil {
+			t.Fatal("expected truncation at session_id length")
+		}
+
+		// Truncated in session_id.
+		if _, _, err := ParseServerHelloHeartbeatMode(makeSH(append(append([]byte(nil), verRand...), 0x04, 0x01))); err == nil {
+			t.Fatal("expected truncation in session_id")
+		}
+
+		// Truncated before extensions (missing cipher/compression).
+		baseSID := append(append([]byte(nil), verRand...), 0x00)
+		if _, _, err := ParseServerHelloHeartbeatMode(makeSH(baseSID)); err == nil {
+			t.Fatal("expected truncation before extensions")
+		}
+
+		// Trailing 1-byte extensions length.
+		baseComp := append(append([]byte(nil), baseSID...), 0x00, 0x2f, 0x00)
+		if _, _, err := ParseServerHelloHeartbeatMode(makeSH(append(append([]byte(nil), baseComp...), 0x00))); err == nil {
+			t.Fatal("expected truncation at extensions length")
+		}
+
+		// Extensions length mismatch.
+		if _, _, err := ParseServerHelloHeartbeatMode(makeSH(append(append([]byte(nil), baseComp...), 0x00, 0x08, 0x00))); err == nil {
+			t.Fatal("expected extensions length mismatch")
+		}
+
+		// Truncated extension header (<4 bytes).
+		if _, _, err := ParseServerHelloHeartbeatMode(makeSH(append(append([]byte(nil), baseComp...), 0x00, 0x02, 0x00, 0x0f))); err == nil {
+			t.Fatal("expected truncated extension header")
+		}
+
+		// Truncated extension data.
+		if _, _, err := ParseServerHelloHeartbeatMode(makeSH(append(append([]byte(nil), baseComp...), 0x00, 0x05, 0x00, 0x0f, 0x00, 0x04, 0x01))); err == nil {
+			t.Fatal("expected truncated extension data")
 		}
 	})
 }

@@ -452,3 +452,244 @@ func TestCheckCCS(t *testing.T) {
 		}
 	})
 }
+
+type ccsScriptConn struct {
+	testutil.StubConn
+	writeCalls    int
+	failWriteAt   int
+	failWriteErr  error
+	readDlCalls   int
+	failReadDlAt  int
+	failReadDlErr error
+}
+
+func (c *ccsScriptConn) Write(p []byte) (int, error) {
+	c.writeCalls++
+	if c.failWriteAt > 0 && c.writeCalls == c.failWriteAt {
+		return 0, c.failWriteErr
+	}
+	return c.StubConn.Write(p)
+}
+
+func (c *ccsScriptConn) SetReadDeadline(t time.Time) error {
+	c.readDlCalls++
+	if c.failReadDlAt > 0 && c.readDlCalls == c.failReadDlAt {
+		return c.failReadDlErr
+	}
+	return c.StubConn.SetReadDeadline(t)
+}
+
+func TestCCSAdditionalCoverage(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default profileBuilderFunc", func(t *testing.T) {
+		t.Parallel()
+
+		var zero CCSInjection
+		if zero.profileBuilderFunc() == nil {
+			t.Fatal("expected non-nil default ProfileBuilder")
+		}
+	})
+
+	t.Run("selectCipherSuites non-RSA fallback and buildClientHello versions", func(t *testing.T) {
+		t.Parallel()
+
+		ecdheOnly := []uint16{ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}
+		p := profileForVersion("example.com", "443", ftls.VersionTLS12, ecdheOnly)
+		got := selectCipherSuites(p, ftls.VersionTLS12)
+		if len(got) != 1 || got[0] != ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 {
+			t.Fatalf("expected fallback to profile suites, got %x", got)
+		}
+
+		// SSL 3.0 omits extensions.
+		recSSL3, err := buildClientHello("example.com", ftls.VersionSSL30, nil)
+		if err != nil {
+			t.Fatalf("buildClientHello SSLv3 failed: %v", err)
+		}
+		if binary.BigEndian.Uint16(recSSL3[1:3]) != ftls.VersionSSL30 {
+			t.Fatalf("expected SSLv3 record version, got 0x%04x", binary.BigEndian.Uint16(recSSL3[1:3]))
+		}
+	})
+
+	t.Run("CheckWithProfile multi-version fallback and all rejected", func(t *testing.T) {
+		t.Parallel()
+
+		alertRec := testutil.BuildTLSRecord(t, tlsutil.RecordTypeAlert, ftls.VersionTLS12, []byte{tlsutil.AlertLevelFatal, 40})
+		shd := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS10, makeServerHelloDone())
+		appData := testutil.BuildTLSRecord(t, tlsutil.RecordTypeApplicationData, ftls.VersionTLS10, []byte("ok"))
+
+		call := 0
+		r := CCSInjection{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				call++
+				if call == 1 {
+					return &testutil.StubConn{Data: alertRec}, nil
+				}
+				return &testutil.StubConn{Data: append(shd, appData...)}, nil
+			},
+		}
+
+		p := &tlsprofile.Profile{
+			Host:              "example.com",
+			Port:              "443",
+			SupportedVersions: []uint16{ftls.VersionTLS12, ftls.VersionTLS10},
+		}
+		if err := r.CheckWithProfile(context.Background(), p); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if r.Vulnerable != result.Vulnerable || call != 2 {
+			t.Fatalf("expected vulnerable after fallback (2 calls), got status=%s calls=%d", r.Vulnerable, call)
+		}
+
+		// All versions rejected before ServerHelloDone.
+		rAll := CCSInjection{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{Data: alertRec}, nil
+			},
+		}
+		if err := rAll.CheckWithProfile(context.Background(), p); err != nil {
+			t.Fatalf("unexpected error when all rejected: %v", err)
+		}
+		if rAll.Vulnerable != result.NotVulnerable {
+			t.Fatalf("expected not vulnerable, got %s", rAll.Vulnerable)
+		}
+	})
+
+	t.Run("probeVersion errors", func(t *testing.T) {
+		t.Parallel()
+
+		wrErr := errors.New("clienthello write failed")
+		r := CCSInjection{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{WriteErr: wrErr}, nil
+			},
+		}
+		if err := r.CheckWithProfile(context.Background(), profileForVersion("example.com", "443", ftls.VersionTLS12, nil)); !errors.Is(err, wrErr) || r.Vulnerable != result.Error {
+			t.Fatalf("expected write error, got err=%v status=%s", err, r.Vulnerable)
+		}
+
+		// Closed during handshake -> NotVulnerable.
+		rEOF := CCSInjection{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{ReadErr: io.EOF}, nil
+			},
+		}
+		if err := rEOF.CheckWithProfile(context.Background(), profileForVersion("example.com", "443", ftls.VersionTLS12, nil)); err != nil || rEOF.Vulnerable != result.NotVulnerable {
+			t.Fatalf("expected not vulnerable on handshake EOF, got err=%v status=%s", err, rEOF.Vulnerable)
+		}
+
+		// Non-closed read error during handshake -> Error.
+		rNet := CCSInjection{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{ReadErr: testutil.NonTimeoutNetErr{}}, nil
+			},
+		}
+		if err := rNet.CheckWithProfile(context.Background(), profileForVersion("example.com", "443", ftls.VersionTLS12, nil)); err == nil || rNet.Vulnerable != result.Error {
+			t.Fatalf("expected error on non-closed handshake error, got err=%v status=%s", err, rNet.Vulnerable)
+		}
+	})
+
+	t.Run("runCCSStepMachine all branches", func(t *testing.T) {
+		t.Parallel()
+
+		warnAlert := testutil.BuildTLSRecord(t, tlsutil.RecordTypeAlert, ftls.VersionTLS12, []byte{tlsutil.AlertLevelWarning, alertUnexpectedMessage})
+		fatalAlert := testutil.BuildTLSRecord(t, tlsutil.RecordTypeAlert, ftls.VersionTLS12, []byte{tlsutil.AlertLevelFatal, alertUnexpectedMessage})
+		ctx := context.Background()
+		boom := errors.New("boom")
+
+		// CCS #1 write error.
+		if _, err := runCCSStepMachine(ctx, &testutil.StubConn{WriteErr: boom}, ftls.VersionTLS12); !errors.Is(err, boom) {
+			t.Fatalf("expected CCS1 write error, got %v", err)
+		}
+
+		// SetReadDeadline error after CCS #1.
+		if _, err := runCCSStepMachine(ctx, &testutil.StubConn{SetReadDeadlineErr: boom}, ftls.VersionTLS12); !errors.Is(err, boom) {
+			t.Fatalf("expected CCS1 read deadline error, got %v", err)
+		}
+
+		// ResetReadDeadline error after CCS #1 timeout.
+		cResetErr := &ccsScriptConn{
+			StubConn:      testutil.StubConn{ReadErr: testutil.TimeoutErr{}},
+			failReadDlAt:  2,
+			failReadDlErr: boom,
+		}
+		if _, err := runCCSStepMachine(ctx, cResetErr, ftls.VersionTLS12); !errors.Is(err, boom) {
+			t.Fatalf("expected ResetReadDeadline error, got %v", err)
+		}
+
+		// CCS #2 write closed after CCS #1 timeout -> Vulnerable.
+		cWr2Timeout := &ccsScriptConn{
+			StubConn:     testutil.StubConn{Chunks: []testutil.ReadChunk{{Err: testutil.TimeoutErr{}}}},
+			failWriteAt:  2,
+			failWriteErr: io.EOF,
+		}
+		if got, err := runCCSStepMachine(ctx, cWr2Timeout, ftls.VersionTLS12); err != nil || got != result.Vulnerable {
+			t.Fatalf("expected vulnerable on closed CCS2 write after timeout, got (%s, %v)", got, err)
+		}
+
+		// CCS #2 write closed after CCS #1 warning -> NotVulnerable.
+		cWr2Warn := &ccsScriptConn{
+			StubConn:     testutil.StubConn{Data: warnAlert},
+			failWriteAt:  2,
+			failWriteErr: io.EOF,
+		}
+		if got, err := runCCSStepMachine(ctx, cWr2Warn, ftls.VersionTLS12); err != nil || got != result.NotVulnerable {
+			t.Fatalf("expected not vulnerable on closed CCS2 write after warning, got (%s, %v)", got, err)
+		}
+
+		// CCS #2 non-closed write error -> Vulnerable.
+		cWr2Other := &ccsScriptConn{
+			StubConn:     testutil.StubConn{Data: warnAlert},
+			failWriteAt:  2,
+			failWriteErr: boom,
+		}
+		if got, err := runCCSStepMachine(ctx, cWr2Other, ftls.VersionTLS12); err != nil || got != result.Vulnerable {
+			t.Fatalf("expected vulnerable on non-closed CCS2 write error, got (%s, %v)", got, err)
+		}
+
+		// SetReadDeadline error after CCS #2.
+		cDl3Err := &ccsScriptConn{
+			StubConn:      testutil.StubConn{Data: warnAlert},
+			failReadDlAt:  3,
+			failReadDlErr: boom,
+		}
+		if _, err := runCCSStepMachine(ctx, cDl3Err, ftls.VersionTLS12); !errors.Is(err, boom) {
+			t.Fatalf("expected CCS2 read deadline error, got %v", err)
+		}
+
+		// CCS #2 read closed after CCS #1 timeout -> Vulnerable.
+		cRd2ClosedTimeout := &testutil.StubConn{Chunks: []testutil.ReadChunk{{Err: testutil.TimeoutErr{}}, {Err: io.EOF}}}
+		if got, err := runCCSStepMachine(ctx, cRd2ClosedTimeout, ftls.VersionTLS12); err != nil || got != result.Vulnerable {
+			t.Fatalf("expected vulnerable on CCS2 EOF after timeout, got (%s, %v)", got, err)
+		}
+
+		// CCS #2 read closed after CCS #1 warning -> NotVulnerable.
+		cRd2ClosedWarn := &testutil.StubConn{Chunks: []testutil.ReadChunk{{Data: warnAlert}, {Err: io.EOF}}}
+		if got, err := runCCSStepMachine(ctx, cRd2ClosedWarn, ftls.VersionTLS12); err != nil || got != result.NotVulnerable {
+			t.Fatalf("expected not vulnerable on CCS2 EOF after warning, got (%s, %v)", got, err)
+		}
+
+		// CCS #2 read timeout after CCS #1 timeout -> Vulnerable.
+		cRd2Timeout := &testutil.StubConn{Chunks: []testutil.ReadChunk{{Err: testutil.TimeoutErr{}}, {Err: testutil.TimeoutErr{}}}}
+		if got, err := runCCSStepMachine(ctx, cRd2Timeout, ftls.VersionTLS12); err != nil || got != result.Vulnerable {
+			t.Fatalf("expected vulnerable on CCS2 timeout, got (%s, %v)", got, err)
+		}
+
+		// CCS #2 fatal alert after CCS #1 timeout -> Vulnerable.
+		cRd2FatalTimeout := &testutil.StubConn{Chunks: []testutil.ReadChunk{{Err: testutil.TimeoutErr{}}, {Data: fatalAlert}}}
+		if got, err := runCCSStepMachine(ctx, cRd2FatalTimeout, ftls.VersionTLS12); err != nil || got != result.Vulnerable {
+			t.Fatalf("expected vulnerable on CCS2 fatal alert after timeout, got (%s, %v)", got, err)
+		}
+
+		// CCS #2 warning alert after CCS #1 warning -> Vulnerable.
+		cRd2Warn := &testutil.StubConn{Chunks: []testutil.ReadChunk{{Data: warnAlert}, {Data: warnAlert}}}
+		if got, err := runCCSStepMachine(ctx, cRd2Warn, ftls.VersionTLS12); err != nil || got != result.Vulnerable {
+			t.Fatalf("expected vulnerable on CCS2 warning alert, got (%s, %v)", got, err)
+		}
+	})
+}

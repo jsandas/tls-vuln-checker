@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
 
@@ -286,4 +287,260 @@ func TestHeartbleedIPLiteralOmitsSNIAndErrors(t *testing.T) {
 	if hCanceled.Vulnerable != result.Error {
 		t.Fatalf("expected vulnerable=%s, got %s", result.Error, hCanceled.Vulnerable)
 	}
+}
+
+type hbScriptConn struct {
+	testutil.StubConn
+	writeCalls     int
+	failWriteAt    int
+	failWriteErr   error
+	writeDlCalls   int
+	failWriteDlAt  int
+	failWriteDlErr error
+}
+
+func (c *hbScriptConn) Write(p []byte) (int, error) {
+	c.writeCalls++
+	if c.failWriteAt > 0 && c.writeCalls == c.failWriteAt {
+		return 0, c.failWriteErr
+	}
+	return c.StubConn.Write(p)
+}
+
+func (c *hbScriptConn) SetWriteDeadline(t time.Time) error {
+	c.writeDlCalls++
+	if c.failWriteDlAt > 0 && c.writeDlCalls == c.failWriteDlAt {
+		return c.failWriteDlErr
+	}
+	return c.StubConn.SetWriteDeadline(t)
+}
+
+func TestHeartbleedAdditionalCoverage(t *testing.T) {
+	t.Parallel()
+
+	sh := buildServerHelloWithHB(t, ftls.VersionTLS12, true, tlsutil.HeartbeatModePeerAllowedToSend)
+	shd := []byte{ftls.TypeServerHelloDone, 0x00, 0x00, 0x00}
+	hsRec := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, append(append([]byte(nil), sh...), shd...))
+	alertRec := testutil.BuildTLSRecord(t, tlsutil.RecordTypeAlert, ftls.VersionTLS12, []byte{tlsutil.AlertLevelFatal, 40})
+
+	leaked := make([]byte, 3+32)
+	leaked[0] = tlsutil.HeartbeatMessageResponse
+	binary.BigEndian.PutUint16(leaked[1:3], 32)
+	vulnHBRec := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHeartbeat, ftls.VersionTLS12, leaked)
+
+	t.Run("default profileBuilderFunc and CheckContext happy path", func(t *testing.T) {
+		t.Parallel()
+
+		var zero Heartbleed
+		if zero.profileBuilderFunc() == nil {
+			t.Fatal("expected non-nil default ProfileBuilder")
+		}
+
+		h := Heartbleed{
+			ProfileBuilder: func(_ context.Context, host, port string) (*tlsprofile.Profile, error) {
+				return profileForVersion(host, port, ftls.VersionTLS12, nil), nil
+			},
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{Data: append(append([]byte(nil), hsRec...), vulnHBRec...)}, nil
+			},
+		}
+		if err := h.CheckContext(context.Background(), "example.com", "443"); err != nil {
+			t.Fatalf("CheckContext failed: %v", err)
+		}
+		if !h.ExtensionEnabled || h.Vulnerable != result.Vulnerable {
+			t.Fatalf("expected true/yes, got %v/%s", h.ExtensionEnabled, h.Vulnerable)
+		}
+	})
+
+	t.Run("multi-version fallback and all rejected", func(t *testing.T) {
+		t.Parallel()
+
+		sh10 := buildServerHelloWithHB(t, ftls.VersionTLS10, true, tlsutil.HeartbeatModePeerAllowedToSend)
+		hs10 := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS10, append(sh10, shd...))
+
+		call := 0
+		h := Heartbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				call++
+				if call == 1 {
+					return &testutil.StubConn{Data: alertRec}, nil
+				}
+				return &testutil.StubConn{Data: append(hs10, vulnHBRec...)}, nil
+			},
+		}
+
+		p := &tlsprofile.Profile{
+			Host:              "example.com",
+			Port:              "443",
+			SupportedVersions: []uint16{ftls.VersionTLS12, ftls.VersionTLS10},
+			SupportedCipherSuites: map[uint16][]uint16{
+				ftls.VersionTLS12: {ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+				ftls.VersionTLS10: {ftls.TLS_RSA_WITH_AES_128_CBC_SHA},
+			},
+		}
+		if err := h.CheckWithProfile(context.Background(), p); err != nil {
+			t.Fatalf("CheckWithProfile fallback failed: %v", err)
+		}
+		if !h.ExtensionEnabled || h.Vulnerable != result.Vulnerable || call != 2 {
+			t.Fatalf("expected true/yes after 2 calls, got %v/%s/%d", h.ExtensionEnabled, h.Vulnerable, call)
+		}
+
+		// All versions rejected before ServerHello.
+		hAll := Heartbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{Data: alertRec}, nil
+			},
+		}
+		if err := hAll.CheckWithProfile(context.Background(), p); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if hAll.ExtensionEnabled || hAll.Vulnerable != result.NotVulnerable {
+			t.Fatalf("expected false/no, got %v/%s", hAll.ExtensionEnabled, hAll.Vulnerable)
+		}
+	})
+
+	t.Run("CheckVersionContext TLS 1.0 and TLS 1.2", func(t *testing.T) {
+		t.Parallel()
+
+		h := Heartbleed{
+			StartTLS: testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{Data: append(append([]byte(nil), hsRec...), vulnHBRec...)}, nil
+			},
+		}
+		if err := h.CheckVersionContext(context.Background(), "example.com", "443", ftls.VersionTLS12); err != nil {
+			t.Fatalf("CheckVersionContext failed: %v", err)
+		}
+		if !h.ExtensionEnabled || h.Vulnerable != result.Vulnerable {
+			t.Fatalf("expected true/yes, got %v/%s", h.ExtensionEnabled, h.Vulnerable)
+		}
+	})
+
+	t.Run("probeVersion write and handshake error paths", func(t *testing.T) {
+		t.Parallel()
+
+		boom := errors.New("boom")
+
+		cases := []struct {
+			name     string
+			conn     net.Conn
+			wantErr  bool
+			wantStat string
+		}{
+			{
+				name:     "clienthello write deadline error",
+				conn:     &hbScriptConn{failWriteDlAt: 1, failWriteDlErr: boom},
+				wantErr:  true,
+				wantStat: result.Error,
+			},
+			{
+				name:     "clienthello write error",
+				conn:     &hbScriptConn{failWriteAt: 1, failWriteErr: boom},
+				wantErr:  true,
+				wantStat: result.Error,
+			},
+			{
+				name:     "handshake EOF",
+				conn:     &testutil.StubConn{ReadErr: io.EOF},
+				wantStat: result.NotVulnerable,
+			},
+			{
+				name:     "handshake non-closed read error",
+				conn:     &testutil.StubConn{ReadErr: testutil.NonTimeoutNetErr{}},
+				wantErr:  true,
+				wantStat: result.Error,
+			},
+			{
+				name:     "heartbeat write deadline error",
+				conn:     &hbScriptConn{StubConn: testutil.StubConn{Data: hsRec}, failWriteDlAt: 2, failWriteDlErr: boom},
+				wantErr:  true,
+				wantStat: result.Error,
+			},
+			{
+				name:     "heartbeat write closed",
+				conn:     &hbScriptConn{StubConn: testutil.StubConn{Data: hsRec}, failWriteAt: 2, failWriteErr: io.EOF},
+				wantStat: result.NotVulnerable,
+			},
+			{
+				name:     "heartbeat write error",
+				conn:     &hbScriptConn{StubConn: testutil.StubConn{Data: hsRec}, failWriteAt: 2, failWriteErr: boom},
+				wantErr:  true,
+				wantStat: result.Error,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				h := Heartbleed{
+					StartTLS:    testutil.NoopStartTLS,
+					DialContext: func(context.Context, string, string) (net.Conn, error) { return tc.conn, nil },
+				}
+				err := h.CheckWithProfile(context.Background(), profileForVersion("example.com", "443", ftls.VersionTLS12, nil))
+				if tc.wantErr && err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if !tc.wantErr && err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if h.Vulnerable != tc.wantStat {
+					t.Fatalf("got status=%s want=%s", h.Vulnerable, tc.wantStat)
+				}
+			})
+		}
+	})
+
+	t.Run("readHeartbeatResponse edge cases", func(t *testing.T) {
+		t.Parallel()
+
+		boom := errors.New("boom")
+
+		// SetReadDeadline error with live context -> NotVulnerable.
+		if got, err := readHeartbeatResponse(context.Background(), &testutil.StubConn{SetReadDeadlineErr: boom}); err != nil || got != result.NotVulnerable {
+			t.Fatalf("expected no/nil, got %s/%v", got, err)
+		}
+
+		// SetReadDeadline error with canceled context -> Error.
+		ctxCanceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if got, err := readHeartbeatResponse(ctxCanceled, &testutil.StubConn{SetReadDeadlineErr: boom}); !errors.Is(err, context.Canceled) || got != result.Error {
+			t.Fatalf("expected error/canceled, got %s/%v", got, err)
+		}
+
+		// Read error with canceled context -> Error.
+		if got, err := readHeartbeatResponse(ctxCanceled, &testutil.StubConn{ReadErr: io.EOF}); !errors.Is(err, context.Canceled) || got != result.Error {
+			t.Fatalf("expected error/canceled on read, got %s/%v", got, err)
+		}
+
+		// Malformed heartbeat record (too short).
+		shortHB := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHeartbeat, ftls.VersionTLS12, []byte{tlsutil.HeartbeatMessageResponse})
+		if got, err := readHeartbeatResponse(context.Background(), &testutil.StubConn{Data: shortHB}); err != nil || got != result.NotVulnerable {
+			t.Fatalf("expected no/nil on short heartbeat, got %s/%v", got, err)
+		}
+
+		// Wrong heartbeat message type.
+		wrongType := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHeartbeat, ftls.VersionTLS12, []byte{tlsutil.HeartbeatMessageRequest, 0x00, 0x10})
+		if got, err := readHeartbeatResponse(context.Background(), &testutil.StubConn{Data: wrongType}); err != nil || got != result.NotVulnerable {
+			t.Fatalf("expected no/nil on wrong hb type, got %s/%v", got, err)
+		}
+
+		// Skip one non-heartbeat record then detect vulnerable heartbeat.
+		appData := testutil.BuildTLSRecord(t, tlsutil.RecordTypeApplicationData, ftls.VersionTLS12, []byte("noise"))
+		if got, err := readHeartbeatResponse(context.Background(), &testutil.StubConn{Data: append(appData, vulnHBRec...)}); err != nil || got != result.Vulnerable {
+			t.Fatalf("expected yes/nil after skipping app data, got %s/%v", got, err)
+		}
+
+		// Exceed maxNonHeartbeatRecord limit -> NotVulnerable.
+		var spam []byte
+		for i := 0; i < maxNonHeartbeatRecord; i++ {
+			spam = append(spam, appData...)
+		}
+		if got, err := readHeartbeatResponse(context.Background(), &testutil.StubConn{Data: spam}); err != nil || got != result.NotVulnerable {
+			t.Fatalf("expected no/nil after max non-heartbeat records, got %s/%v", got, err)
+		}
+	})
 }
