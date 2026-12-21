@@ -3,8 +3,8 @@ package poodletls
 import (
 	"context"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodleactive"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodleactive"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 // POODLETLS checks for POODLE-TLS (CVE-2014-8730).

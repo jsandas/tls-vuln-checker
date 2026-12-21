@@ -15,9 +15,9 @@ These tests validate vulnerability checks against multiple dockerized TLS endpoi
 - `helpers_test.go` — shared endpoint definitions, TCP readiness waits, `assertVuln`, and a `sync.Once`-cached `profileForEndpoint` helper so profile-driven tests build each endpoint's TLS profile once per run.
 - `tlsprofile_test.go` — validates `tlsprofile.Build` directly across HTTPS and STARTTLS endpoints.
 - `support_checks_test.go` — `RC4`, `BEAST`, `DROWN`, `POODLE (SSL)`, `CRIME`, `FREAK`, and `LOGJAM` via `CheckWithProfile`, plus an end-to-end `RC4.Check` smoke test.
-- `poodle_active_test.go` — `POODLE (TLS)`, `Zombie POODLE`, `GOLDENDOODLE`, and `Sleeping POODLE` via `CheckWithProfile`.
+- `poodle_active_test.go`, `ccs_test.go`, `heartbleed_test.go` — profile-gated active probe suites using `CheckWithProfile`.
+- `debianweakkey_test.go` — Debian weak-key check via `CheckWithProfile` and end-to-end `Check(host, port)`.
 - `ticketbleed_test.go`, `clientreneg_test.go`, `robot_test.go`, `opossum_test.go` — standalone active probe suites.
-- `ccs_test.go`, `heartbleed_test.go` — legacy standalone active probe suites (to be reconciled with the shared endpoint catalog separately).
 
 ## Run
 

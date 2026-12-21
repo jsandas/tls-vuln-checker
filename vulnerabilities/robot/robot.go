@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,8 +15,8 @@ import (
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/internal/result"
-	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 )
 
 const (
@@ -348,22 +347,7 @@ func extractRSAPublicKey(certMsg []byte) (*rsa.PublicKey, error) {
 	}
 
 	body := certMsg[4 : 4+bodyLen]
-	if len(body) < 3 {
-		return nil, errors.New("certificate list missing")
-	}
-
-	listLen := int(body[0])<<16 | int(body[1])<<8 | int(body[2])
-	if 3+listLen > len(body) || listLen < 3 {
-		return nil, errors.New("certificate list invalid")
-	}
-
-	firstLen := int(body[3])<<16 | int(body[4])<<8 | int(body[5])
-	if 6+firstLen > len(body) || firstLen == 0 {
-		return nil, errors.New("first certificate invalid")
-	}
-
-	certDER := body[6 : 6+firstLen]
-	cert, err := x509.ParseCertificate(certDER)
+	cert, err := tlsutil.ExtractLeafCertificate(body)
 	if err != nil {
 		return nil, err
 	}

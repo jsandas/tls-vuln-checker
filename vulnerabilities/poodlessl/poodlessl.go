@@ -4,9 +4,9 @@ import (
 	"context"
 	"time"
 
-	"github.com/jsandas/tls-vuln-checker/internal/result"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodlecommon"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodlecommon"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 const defaultCheckTimeout = 15 * time.Second

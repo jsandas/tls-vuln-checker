@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/goldendoodle"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/poodletls"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/sleepingpoodle"
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/zombiepoodle"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/goldendoodle"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodletls"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/sleepingpoodle"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/zombiepoodle"
 )
 
 type poodleActiveCase struct {

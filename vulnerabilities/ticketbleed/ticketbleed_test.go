@@ -14,9 +14,9 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/internal/result"
-	"github.com/jsandas/tls-vuln-checker/internal/testutil"
-	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 )
 
 func buildServerHello(t *testing.T, sessionID []byte) []byte {

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/tlsprofile"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 type testEndpoint struct {

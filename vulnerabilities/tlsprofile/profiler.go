@@ -2,7 +2,9 @@ package tlsprofile
 
 import (
 	"context"
+	"crypto"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -14,7 +16,7 @@ import (
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 )
 
 const (
@@ -94,6 +96,19 @@ type Profile struct {
 	CompressionProbedVersions []uint16 `json:"compressionProbedVersions"`
 	// CompressionProbeErrors stores failed compression probe errors by version.
 	CompressionProbeErrors map[uint16]string `json:"compressionProbeErrors"`
+	// LeafCertificate holds the server's leaf X.509 certificate captured during probing.
+	LeafCertificate *x509.Certificate `json:"-"`
+	// PeerCertificates holds the server's presented certificate chain captured during probing.
+	PeerCertificates []*x509.Certificate `json:"-"`
+}
+
+// PublicKey returns the leaf certificate's public key, or nil if unavailable.
+func (p *Profile) PublicKey() crypto.PublicKey {
+	if p == nil || p.LeafCertificate == nil {
+		return nil
+	}
+
+	return p.LeafCertificate.PublicKey
 }
 
 // SupportsVersion reports whether the target accepted the provided TLS version.
@@ -233,6 +248,8 @@ func (p *Profiler) probeVersions(
 		anyProtocolResponse bool
 		goSupportedVersions = make(map[uint16]bool)
 		representativeErr   error
+		bestCertVersion     uint16
+		bestCertFromGo      bool
 	)
 
 	recordError := func(version uint16, source string, err error) {
@@ -249,7 +266,7 @@ func (p *Profiler) probeVersions(
 		}
 	}
 
-	recordVersion := func(version uint16, fromGo bool, dhBits int, sslv2Ciphers []uint32) {
+	recordVersion := func(version uint16, fromGo bool, dhBits int, sslv2Ciphers []uint32, certs []*x509.Certificate) {
 		mu.Lock()
 		defer mu.Unlock()
 
@@ -268,6 +285,15 @@ func (p *Profiler) probeVersions(
 		if len(sslv2Ciphers) > 0 && len(profile.SSLv2CipherSuites) == 0 {
 			profile.SSLv2CipherSuites = append([]uint32(nil), sslv2Ciphers...)
 		}
+
+		if len(certs) > 0 && certs[0] != nil {
+			if profile.LeafCertificate == nil || version > bestCertVersion || (version == bestCertVersion && fromGo && !bestCertFromGo) {
+				bestCertVersion = version
+				bestCertFromGo = fromGo
+				profile.LeafCertificate = certs[0]
+				profile.PeerCertificates = append([]*x509.Certificate(nil), certs...)
+			}
+		}
 	}
 
 	for _, version := range versions {
@@ -283,13 +309,13 @@ func (p *Profiler) probeVersions(
 				}
 				defer releaseSem(sem)
 
-				supported, err := p.probeVersion(ctx, timeout, host, port, ver)
+				supported, certs, err := p.probeVersion(ctx, timeout, host, port, ver)
 				if err != nil {
 					recordError(ver, "go-tls", err)
 				}
 
 				if supported {
-					recordVersion(ver, true, 0, nil)
+					recordVersion(ver, true, 0, nil, certs)
 				}
 			}(version)
 		}
@@ -305,13 +331,17 @@ func (p *Profiler) probeVersions(
 			}
 			defer releaseSem(sem)
 
-			supported, dhBits, sslv2Ciphers, err := p.probeVersionRaw(ctx, timeout, host, port, ver)
+			supported, dhBits, sslv2Ciphers, leafCert, err := p.probeVersionRaw(ctx, timeout, host, port, ver)
 			if err != nil {
 				recordError(ver, "raw", err)
 			}
 
 			if supported {
-				recordVersion(ver, false, dhBits, sslv2Ciphers)
+				var certs []*x509.Certificate
+				if leafCert != nil {
+					certs = []*x509.Certificate{leafCert}
+				}
+				recordVersion(ver, false, dhBits, sslv2Ciphers, certs)
 			}
 		}(version)
 	}
@@ -540,7 +570,7 @@ func (p *Profiler) probeVersion(
 	timeout time.Duration,
 	host, port string,
 	version uint16,
-) (bool, error) {
+) (bool, []*x509.Certificate, error) {
 	cfg := &tls.Config{
 		//gosec:disable G402 -- InsecureSkipVerify is intentionally used in this project
 		InsecureSkipVerify: true,
@@ -553,11 +583,12 @@ func (p *Profiler) probeVersion(
 		cfg.CipherSuites = cipherSuitesForVersion(version)
 	}
 
-	if err := p.handshake(ctx, timeout, host, port, cfg); err != nil {
-		return false, err
+	certs, err := p.handshake(ctx, timeout, host, port, cfg)
+	if err != nil {
+		return false, nil, err
 	}
 
-	return true, nil
+	return true, certs, nil
 }
 
 func (p *Profiler) probeCipherSuite(
@@ -576,7 +607,7 @@ func (p *Profiler) probeCipherSuite(
 		CipherSuites:       []uint16{suite},
 	}
 
-	err := p.handshake(ctx, timeout, host, port, cfg)
+	_, err := p.handshake(ctx, timeout, host, port, cfg)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return false, ctxErr
@@ -593,30 +624,30 @@ func (p *Profiler) probeVersionRaw(
 	timeout time.Duration,
 	host, port string,
 	version uint16,
-) (bool, int, []uint32, error) {
+) (bool, int, []uint32, *x509.Certificate, error) {
 	if version == ftls.VersionSSL20 {
 		result, err := p.rawSSLv2HandshakeFunc()(ctx, timeout, host, port)
 		if err != nil {
-			return false, 0, nil, err
+			return false, 0, nil, nil, err
 		}
 
 		if result == nil {
-			return false, 0, nil, errors.New("raw probe returned nil sslv2 result")
+			return false, 0, nil, nil, errors.New("raw probe returned nil sslv2 result")
 		}
 
-		return result.Protocol == ftls.VersionSSL20, 0, result.Ciphers, nil
+		return result.Protocol == ftls.VersionSSL20, 0, result.Ciphers, nil, nil
 	}
 
 	result, err := p.rawTLSHandshakeFunc()(ctx, timeout, host, port, version, nil, nil)
 	if err != nil {
-		return false, 0, nil, err
+		return false, 0, nil, nil, err
 	}
 
 	if result == nil {
-		return false, 0, nil, errors.New("raw probe returned nil result")
+		return false, 0, nil, nil, errors.New("raw probe returned nil result")
 	}
 
-	return result.Protocol == version, result.DHPrimeBits, nil, nil
+	return result.Protocol == version, result.DHPrimeBits, nil, result.LeafCertificate, nil
 }
 
 func (p *Profiler) probeCipherSuiteRaw(
@@ -646,7 +677,7 @@ func (p *Profiler) probeCipherSuiteRaw(
 	return false, 0, nil
 }
 
-func (p *Profiler) handshake(ctx context.Context, timeout time.Duration, host, port string, cfg *tls.Config) error {
+func (p *Profiler) handshake(ctx context.Context, timeout time.Duration, host, port string, cfg *tls.Config) ([]*x509.Certificate, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -654,19 +685,28 @@ func (p *Profiler) handshake(ctx context.Context, timeout time.Duration, host, p
 
 	conn, err := p.dialFunc()(probeCtx, "tcp", target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if err = p.startTLSFunc()(probeCtx, conn, port); err != nil {
 		_ = conn.Close()
 
-		return fmt.Errorf("starttls: %w", err)
+		return nil, fmt.Errorf("starttls: %w", err)
 	}
 
 	tlsConn := tls.Client(conn, cfg)
 	defer tlsConn.Close()
 
-	return tlsConn.HandshakeContext(probeCtx)
+	if err = tlsConn.HandshakeContext(probeCtx); err != nil {
+		return nil, err
+	}
+
+	state := tlsConn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return nil, nil
+	}
+
+	return append([]*x509.Certificate(nil), state.PeerCertificates...), nil
 }
 
 func cipherSuitesForVersion(version uint16) []uint16 {

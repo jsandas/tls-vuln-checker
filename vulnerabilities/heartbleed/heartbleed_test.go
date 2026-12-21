@@ -1,209 +1,289 @@
 package heartbleed
 
 import (
-	"bufio"
-	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/binary"
 	"errors"
-	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
-	"time"
 
-	"github.com/jsandas/tls-vuln-checker/internal/result"
-	"github.com/jsandas/tls-vuln-checker/internal/testutil"
+	"github.com/jsandas/tls-simulator/ftls"
+
+	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
-func TestHeartbleedExtensionDisabled(t *testing.T) {
-	// Start a local HTTPS server
-	server := httptest.NewTLSServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		// Test request parameters
-		if req.URL.String() == "/" {
-			// Send response to be tested
-			rw.Header().Set("Server", "Apache")
-			rw.Write([]byte("Hello"))
-		}
-	}))
-	// Close the server when test finishes d
-	defer server.Close()
+const alertUnexpectedMessage uint8 = 10
 
-	s := strings.ReplaceAll(server.URL, "https://", "")
-	host, port, _ := net.SplitHostPort(s)
-
-	var r Heartbleed
-
-	r.Check(host, port, 771)
-
-	if r.Vulnerable == result.Vulnerable || r.ExtensionEnabled {
-		t.Errorf("Wrong return, got: %s/%v, want: %s/%v.", r.Vulnerable, r.ExtensionEnabled, result.NotApplicable, false)
+func profileForVersion(host, port string, version uint16, suites []uint16) *tlsprofile.Profile {
+	p := &tlsprofile.Profile{
+		Host:                  host,
+		Port:                  port,
+		SupportedVersions:     []uint16{version},
+		SupportedCipherSuites: make(map[uint16][]uint16),
+	}
+	if len(suites) > 0 {
+		p.SupportedCipherSuites[version] = suites
 	}
 
-	var rTLS13 Heartbleed
-	rTLS13.Check(host, port, 772)
-
-	if rTLS13.Vulnerable == result.Vulnerable || rTLS13.ExtensionEnabled {
-		t.Errorf("Wrong return, got: %v/%v, want: %s/%v.", rTLS13.Vulnerable, rTLS13.ExtensionEnabled, result.NotVulnerable, false)
-	}
+	return p
 }
 
-func TestHeartBleedConnectFail(t *testing.T) {
-	var r Heartbleed
+func buildServerHelloWithHB(t *testing.T, version uint16, withHB bool, mode uint8) []byte {
+	t.Helper()
 
-	err := r.Check("127.0.0.1", "4242", 771)
-	if err == nil {
-		t.Errorf("Wrong return, got: %s, want: error message", err)
+	body := make([]byte, 0, 50)
+	body = append(body, byte(version>>8), byte(version))
+	body = append(body, make([]byte, 32)...) // random
+	body = append(body, 0x00)                // session id len
+	body = append(body, 0xc0, 0x2f)          // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+	body = append(body, 0x00)                // null compression
+
+	if withHB {
+		ext := []byte{0x00, 0x0f, 0x00, 0x01, mode}
+		var lenBuf [2]byte
+		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(ext)))
+		body = append(body, lenBuf[:]...)
+		body = append(body, ext...)
 	}
+
+	msg := make([]byte, 4+len(body))
+	msg[0] = ftls.TypeServerHello
+	msg[1] = byte(len(body) >> 16)
+	msg[2] = byte(len(body) >> 8)
+	msg[3] = byte(len(body))
+	copy(msg[4:], body)
+
+	return msg
 }
 
-// TestHeartbleedExtensionEnabled starts a minimal TCP server that
-// responds with a ServerHello-like byte sequence containing the
-// heartbeat extension (0x000f) and verifies that the Heartbleed
-// check detects that the extension is enabled.
-func TestCheckExtensionDetectsHeartbeat(t *testing.T) {
-	// Build a ServerHello-like byte sequence that contains the
-	// heartbeat extension bytes (00 0f 00 01 01) and the
-	// serverHello finished marker (0e000000). The checkExtension
-	// function only looks for those substrings in the read stream,
-	// so we can test detection without performing a full TLS
-	// handshake.
-	data := []byte{
-		0x16, 0x03, 0x03, 0x00, 0x11,
-		0x02, 0x00, 0x00, 0x0d,
-		0x03, 0x03,
-	}
-	data = append(data, make([]byte, 8)...)
-	// heartbeat extension: type(0x000f) length(0x0001) value(0x01)
-	data = append(data, 0x00, 0x0f, 0x00, 0x01, 0x01)
-	// serverHello finished marker
-	data = append(data, 0x0e, 0x00, 0x00, 0x00)
-
-	r := bufio.NewReader(bytes.NewReader(data))
-
-	enabled, err := checkExtension(r)
-	if err != nil {
-		t.Fatalf("checkExtension returned error: %v", err)
-	}
-
-	if !enabled {
-		t.Fatalf("expected heartbeat extension to be detected, got false")
-	}
-}
-
-// TestHeartbleedOnPort443 attempts to bind a TCP server on 127.0.0.1:443 and
-// exercise the full Check path. The test is skipped if binding to port 443
-// fails (insufficient privileges or port in use).
-func TestHeartbleedWithMockStartTLS(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	lc := net.ListenConfig{}
-
-	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to listen: %v", err)
-	}
-	// Register wait before ln.Close() so LIFO defers close the listener first and unblock Accept().
-	serverDone := make(chan struct{})
-	defer func() { <-serverDone }()
-	defer ln.Close()
-
-	// Start a server goroutine that responds with a ServerHello-like
-	// byte sequence containing the heartbeat extension so the
-	// check path will detect it.
-	go func() {
-		defer close(serverDone)
-
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-
-		// Read the ClientHello sent by the check
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		tmp := make([]byte, 8192)
-		_, _ = conn.Read(tmp)
-
-		// Build ServerHello-like response containing heartbeat extension
-		resp := []byte{
-			0x16, 0x03, 0x03, 0x00, 0x11,
-			0x02, 0x00, 0x00, 0x0d,
-			0x03, 0x03,
-		}
-		resp = append(resp, make([]byte, 8)...)
-		// heartbeat extension: type(0x000f) length(0x0001) value(0x01)
-		resp = append(resp, 0x00, 0x0f, 0x00, 0x01, 0x01)
-		// serverHello finished marker
-		resp = append(resp, 0x0e, 0x00, 0x00, 0x00)
-
-		_, _ = conn.Write(resp)
-
-		// Read the heartbeat payload that the client sends
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		_, _ = conn.Read(tmp)
-
-		// Send a large heartbeat response (>1600 bytes) to trigger vulnerability detection
-		// Format: record type (0x18) | TLS version (0x0303) | length (2 bytes) | payload
-		largePayload := make([]byte, 2000) // Well over the 1600 byte threshold
-		for i := range largePayload {
-			largePayload[i] = byte(i & 0xff) // Fill with a repeating pattern
-		}
-
-		heartbeatResp := []byte{
-			0x18,       // Heartbeat record type
-			0x03, 0x03, // TLS 1.2
-		}
-		// Add length (2 bytes, big-endian)
-		heartbeatResp = append(heartbeatResp, byte(len(largePayload)>>8), byte(len(largePayload)))
-		// Add the actual payload
-		heartbeatResp = append(heartbeatResp, largePayload...)
-
-		_, _ = conn.Write(heartbeatResp)
-	}()
-
-	host := "127.0.0.1"
-	port := fmt.Sprintf("%d", ln.Addr().(*net.TCPAddr).Port)
-
-	h := Heartbleed{StartTLS: testutil.NoopStartTLS}
-
-	err = h.Check(host, port, 771)
-	if err != nil {
-		t.Fatalf("Heartbleed.Check failed: %v", err)
-	}
-
-	if !h.ExtensionEnabled {
-		t.Fatalf("expected heartbeat extension to be detected")
-	}
-
-	if h.Vulnerable != result.Vulnerable {
-		t.Fatalf("expected server to be detected as vulnerable when returning large payload, got status=%s", h.Vulnerable)
-	}
-
-	fmt.Printf("TestHeartbleedWithMockStartTLS completed: extension=%v vulnerable=%s\n", h.ExtensionEnabled, h.Vulnerable)
-}
-
-func TestHeartbleedCheckContextCanceled(t *testing.T) {
+func TestHeartbleedExtensionDisabledModernTLS12(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		_, _ = rw.Write([]byte("ok"))
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		MaxVersion: tls.VersionTLS12,
+	}
+	srv.StartTLS()
+	defer srv.Close()
 
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split host port: %v", err)
+	}
+
+	var h Heartbleed
+	if err := h.CheckWithProfile(context.Background(), profileForVersion(host, port, ftls.VersionTLS12, nil)); err != nil {
+		t.Fatalf("CheckWithProfile failed: %v", err)
+	}
+
+	if h.Vulnerable != result.NotVulnerable || h.ExtensionEnabled {
+		t.Fatalf("got %s/%v, want %s/false", h.Vulnerable, h.ExtensionEnabled, result.NotVulnerable)
+	}
+}
+
+func TestHeartbleedTLS13ShortCircuit(t *testing.T) {
+	t.Parallel()
+
+	dialCalled := false
 	h := Heartbleed{
-		StartTLS: testutil.NoopStartTLS,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return nil, ctx.Err()
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dialCalled = true
+			return nil, errors.New("should not dial")
 		},
 	}
 
-	err := h.CheckContext(ctx, "example.com", "443", 771)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
+	p13 := profileForVersion("example.com", "443", ftls.VersionTLS13, nil)
+	if err := h.CheckWithProfile(context.Background(), p13); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if h.Vulnerable != result.NotVulnerable || h.ExtensionEnabled || dialCalled {
+		t.Fatalf("got status=%s ext=%v dialed=%v, want no/false/false", h.Vulnerable, h.ExtensionEnabled, dialCalled)
 	}
 
+	if err := h.CheckVersionContext(context.Background(), "example.com", "443", ftls.VersionTLS13); err != nil {
+		t.Fatalf("unexpected CheckVersionContext error: %v", err)
+	}
+	if h.Vulnerable != result.NotVulnerable || h.ExtensionEnabled {
+		t.Fatalf("expected no/false for TLS 1.3 CheckVersionContext, got %s/%v", h.Vulnerable, h.ExtensionEnabled)
+	}
+}
+
+func TestHeartbleedVulnerableResponses(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single record response", func(t *testing.T) {
+		t.Parallel()
+
+		sh := buildServerHelloWithHB(t, ftls.VersionTLS12, true, tlsutil.HeartbeatModePeerAllowedToSend)
+		shd := []byte{ftls.TypeServerHelloDone, 0x00, 0x00, 0x00}
+		hsRec := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, append(sh, shd...))
+
+		leaked := make([]byte, 3+64)
+		leaked[0] = tlsutil.HeartbeatMessageResponse
+		binary.BigEndian.PutUint16(leaked[1:3], 64)
+		hbRec := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHeartbeat, ftls.VersionTLS12, leaked)
+
+		stub := &testutil.StubConn{Data: append(hsRec, hbRec...)}
+		h := Heartbleed{
+			StartTLS:    testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) { return stub, nil },
+		}
+
+		if err := h.CheckWithProfile(context.Background(), profileForVersion("example.com", "443", ftls.VersionTLS12, nil)); err != nil {
+			t.Fatalf("CheckWithProfile failed: %v", err)
+		}
+		if !h.ExtensionEnabled || h.Vulnerable != result.Vulnerable {
+			t.Fatalf("got ext=%v status=%s, want true/%s", h.ExtensionEnabled, h.Vulnerable, result.Vulnerable)
+		}
+	})
+
+	t.Run("multi record fragmented response", func(t *testing.T) {
+		t.Parallel()
+
+		sh := buildServerHelloWithHB(t, ftls.VersionTLS12, true, tlsutil.HeartbeatModePeerAllowedToSend)
+		shd := []byte{ftls.TypeServerHelloDone, 0x00, 0x00, 0x00}
+		hsRec := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, append(sh, shd...))
+
+		// First record holds only the 3-byte heartbeat response header claiming 128 bytes.
+		hbRec1 := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHeartbeat, ftls.VersionTLS12, []byte{tlsutil.HeartbeatMessageResponse, 0x00, 0x80})
+		// Second record carries leaked payload bytes.
+		hbRec2 := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHeartbeat, ftls.VersionTLS12, make([]byte, 32))
+
+		stream := append(append(hsRec, hbRec1...), hbRec2...)
+		stub := &testutil.StubConn{Data: stream}
+		h := Heartbleed{
+			StartTLS:    testutil.NoopStartTLS,
+			DialContext: func(context.Context, string, string) (net.Conn, error) { return stub, nil },
+		}
+
+		if err := h.CheckWithProfile(context.Background(), profileForVersion("example.com", "443", ftls.VersionTLS12, nil)); err != nil {
+			t.Fatalf("CheckWithProfile failed: %v", err)
+		}
+		if !h.ExtensionEnabled || h.Vulnerable != result.Vulnerable {
+			t.Fatalf("got ext=%v status=%s, want true/%s", h.ExtensionEnabled, h.Vulnerable, result.Vulnerable)
+		}
+	})
+}
+
+func TestHeartbleedPatchedWhenExtensionEnabled(t *testing.T) {
+	t.Parallel()
+
+	sh := buildServerHelloWithHB(t, ftls.VersionTLS12, true, tlsutil.HeartbeatModePeerAllowedToSend)
+	shd := []byte{ftls.TypeServerHelloDone, 0x00, 0x00, 0x00}
+	hsRec := testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, append(sh, shd...))
+
+	cases := []struct {
+		name string
+		tail []byte
+		err  error
+	}{
+		{
+			name: "zero length heartbeat response",
+			tail: testutil.BuildTLSRecord(t, tlsutil.RecordTypeHeartbeat, ftls.VersionTLS12, []byte{tlsutil.HeartbeatMessageResponse, 0x00, 0x00}),
+		},
+		{
+			name: "alert record",
+			tail: testutil.BuildTLSRecord(t, tlsutil.RecordTypeAlert, ftls.VersionTLS12, []byte{tlsutil.AlertLevelFatal, alertUnexpectedMessage}),
+		},
+		{
+			name: "connection close",
+			err:  io.EOF,
+		},
+		{
+			name: "timeout",
+			err:  testutil.TimeoutErr{},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			chunks := []testutil.ReadChunk{{Data: hsRec}}
+			if len(tc.tail) > 0 {
+				chunks = append(chunks, testutil.ReadChunk{Data: tc.tail})
+			} else {
+				chunks = append(chunks, testutil.ReadChunk{Err: tc.err})
+			}
+
+			stub := &testutil.StubConn{Chunks: chunks}
+			h := Heartbleed{
+				StartTLS:    testutil.NoopStartTLS,
+				DialContext: func(context.Context, string, string) (net.Conn, error) { return stub, nil },
+			}
+
+			if err := h.CheckWithProfile(context.Background(), profileForVersion("example.com", "443", ftls.VersionTLS12, nil)); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !h.ExtensionEnabled || h.Vulnerable != result.NotVulnerable {
+				t.Fatalf("got ext=%v status=%s, want true/%s", h.ExtensionEnabled, h.Vulnerable, result.NotVulnerable)
+			}
+		})
+	}
+}
+
+func TestHeartbleedIPLiteralOmitsSNIAndErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		rec, err := buildClientHello(host, ftls.VersionTLS12, nil)
+		if err != nil {
+			t.Fatalf("buildClientHello(%q) failed: %v", host, err)
+		}
+		ch := &ftls.ClientHelloMsg{}
+		if !ch.Unmarshal(rec[5:]) {
+			t.Fatalf("failed to unmarshal ClientHello for %q", host)
+		}
+		if ch.ServerName != "" {
+			t.Fatalf("expected empty SNI for IP literal %q, got %q", host, ch.ServerName)
+		}
+	}
+
+	buildErr := errors.New("profile failed")
+	h := Heartbleed{
+		ProfileBuilder: func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			return nil, buildErr
+		},
+	}
+	if err := h.CheckContext(context.Background(), "example.com", "443"); !errors.Is(err, buildErr) {
+		t.Fatalf("expected %v, got %v", buildErr, err)
+	}
 	if h.Vulnerable != result.Error {
-		t.Fatalf("expected vulnerable=%s, got %s", result.Error, h.Vulnerable)
+		t.Fatalf("expected error status, got %s", h.Vulnerable)
+	}
+
+	if err := h.CheckWithProfile(context.Background(), nil); err == nil || h.Vulnerable != result.Error {
+		t.Fatalf("expected error for nil profile, got err=%v status=%s", err, h.Vulnerable)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	hCanceled := Heartbleed{
+		StartTLS: testutil.NoopStartTLS,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("dial failed")
+		},
+	}
+	if err := hCanceled.Check("example.com", "443"); err == nil {
+		t.Fatal("expected dial error")
+	}
+	if err := hCanceled.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if hCanceled.Vulnerable != result.Error {
+		t.Fatalf("expected vulnerable=%s, got %s", result.Error, hCanceled.Vulnerable)
 	}
 }

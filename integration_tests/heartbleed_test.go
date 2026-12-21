@@ -3,110 +3,93 @@
 package integrationtests
 
 import (
-	"crypto/tls"
+	"context"
 	"testing"
+	"time"
 
-	"github.com/jsandas/tls-vuln-checker/vulnerabilities/heartbleed"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/heartbleed"
 )
 
-// heartbleedCase describes a single Heartbleed integration test scenario.
 type heartbleedCase struct {
-	name               string
-	host               string
-	port               string
-	tlsVersion         int
+	endpoint           testEndpoint
 	expectedVulnerable string
 	expectedExtension  bool
-	// reason documents why this (OpenSSL, TLS config) combination produces this result.
-	reason string
+	reason             string
 }
 
 func TestHeartbleed(t *testing.T) {
 	cases := []heartbleedCase{
 		{
-			name:               "patched_openssl_tls12_tls13",
-			host:               "127.0.0.1",
-			port:               "443",
-			tlsVersion:         tls.VersionTLS12,
-			expectedVulnerable: "n/a",
+			endpoint:           epPatchedTLS12TLS13,
+			expectedVulnerable: "no",
 			expectedExtension:  false,
 			reason:             "OpenSSL 3.5.7 does not advertise the heartbeat extension",
 		},
 		{
-			name:               "patched_openssl_tls12_only",
-			host:               "127.0.0.1",
-			port:               "1443",
-			tlsVersion:         tls.VersionTLS12,
-			expectedVulnerable: "n/a",
+			endpoint:           epPatchedTLS12Only,
+			expectedVulnerable: "no",
 			expectedExtension:  false,
 			reason:             "OpenSSL 3.5.7 does not advertise the heartbeat extension regardless of TLS version range",
 		},
 		{
-			name:               "patched_openssl_tls10_plus",
-			host:               "127.0.0.1",
-			port:               "2443",
-			tlsVersion:         tls.VersionTLS12,
-			expectedVulnerable: "n/a",
+			endpoint:           epPatchedTLS10Plus,
+			expectedVulnerable: "no",
 			expectedExtension:  false,
 			reason:             "OpenSSL 3.5.7 does not advertise the heartbeat extension regardless of TLS version range",
 		},
 		{
-			// OpenSSL 1.0.1f is Heartbleed-vulnerable; with TLS 1.2 enabled this scenario should
-			// advertise the heartbeat extension and be reported as vulnerable.
-			name:               "vulnerable_openssl_tls12_only",
-			host:               "127.0.0.1",
-			port:               "3443",
-			tlsVersion:         tls.VersionTLS12,
+			endpoint:           epVulnTLS12Only,
 			expectedVulnerable: "yes",
 			expectedExtension:  true,
-			reason:             "OpenSSL 1.0.1f advertises the heartbeat extension and is exploitable",
+			reason:             "OpenSSL 1.0.1f advertises the heartbeat extension and is exploitable on TLS 1.2",
 		},
 		{
-			name:               "vulnerable_openssl_tls10_plus",
-			host:               "127.0.0.1",
-			port:               "4443",
-			tlsVersion:         tls.VersionTLS10,
+			endpoint:           epVulnTLS10Plus,
 			expectedVulnerable: "yes",
 			expectedExtension:  true,
-			reason:             "OpenSSL 1.0.1f advertises the heartbeat extension and is exploitable",
+			reason:             "OpenSSL 1.0.1f advertises the heartbeat extension and is exploitable across TLS 1.0–1.2",
 		},
 		{
-			name:               "vulnerable_openssl_sslv2_tls12",
-			host:               "127.0.0.1",
-			port:               "5443",
-			tlsVersion:         tls.VersionTLS10,
+			endpoint:           epVulnSSLv2TLS12,
 			expectedVulnerable: "yes",
 			expectedExtension:  true,
 			reason:             "OpenSSL 1.0.1f advertises the heartbeat extension and is exploitable across all configured protocol versions",
+		},
+		{
+			endpoint:           epPostfixSMTP,
+			expectedVulnerable: "no",
+			expectedExtension:  true,
+			reason:             "Postfix 2.11.0 SMTP STARTTLS runs Ubuntu-patched OpenSSL 1.0.1f-1ubuntu2.27 (advertises heartbeat extension but drops malformed Heartbleed requests)",
+		},
+		{
+			endpoint:           epPostfixSubmission,
+			expectedVulnerable: "no",
+			expectedExtension:  true,
+			reason:             "Postfix 2.11.0 submission STARTTLS runs Ubuntu-patched OpenSSL 1.0.1f-1ubuntu2.27 (advertises heartbeat extension but drops malformed Heartbleed requests)",
 		},
 	}
 
 	for _, tc := range cases {
 		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.endpoint.name, func(t *testing.T) {
 			t.Parallel()
 			t.Logf("scenario: %s", tc.reason)
 
-			host := envDefault("HEARTBLEED_"+tc.name+"_HOST", tc.host)
-			port := envDefault("HEARTBLEED_"+tc.name+"_PORT", tc.port)
+			profile := profileForEndpoint(t, tc.endpoint)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
 
-			waitForTCP(t, host, port)
-
-			var result heartbleed.Heartbleed
-
-			if err := result.Check(host, port, tc.tlsVersion); err != nil {
+			var check heartbleed.Heartbleed
+			if err := check.CheckWithProfile(ctx, profile); err != nil {
 				t.Fatalf("heartbleed check returned unexpected error: %v", err)
 			}
 
-			if result.ExtensionEnabled != tc.expectedExtension {
+			if check.ExtensionEnabled != tc.expectedExtension {
 				t.Errorf("expected heartbeat extension enabled=%v, got=%v\n  scenario: %s",
-					tc.expectedExtension, result.ExtensionEnabled, tc.reason)
+					tc.expectedExtension, check.ExtensionEnabled, tc.reason)
 			}
 
-			if result.Vulnerable != tc.expectedVulnerable {
-				t.Errorf("expected vulnerable=%s, got vulnerable=%s\n  scenario: %s",
-					tc.expectedVulnerable, result.Vulnerable, tc.reason)
-			}
+			assertVuln(t, tc.endpoint.name, check.Vulnerable, tc.expectedVulnerable, tc.reason)
 		})
 	}
 }

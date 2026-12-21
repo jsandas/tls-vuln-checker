@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jsandas/tls-vuln-checker/internal/result"
-	"github.com/jsandas/tls-vuln-checker/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 )
 
 func TestFormatHostHeader(t *testing.T) {

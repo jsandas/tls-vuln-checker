@@ -1,4 +1,4 @@
-module github.com/jsandas/tls-vuln-checker
+module github.com/jsandas/tls-vuln-checker/v2
 
 go 1.27.0
 
