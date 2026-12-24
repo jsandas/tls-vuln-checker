@@ -49,7 +49,7 @@ const (
 // ErrBlacklistNotFound is returned when the required blacklist.RSA-<size> file cannot be found.
 var ErrBlacklistNotFound = errors.New("debian weak key blacklist file not found")
 
-var supportedKeySizes = []int{512, 1024, 2048, 4096}
+var supportedKeySizes = []int{1024, 2048, 3072, 4096}
 
 var sslv3FallbackSuites = []uint16{
 	ftls.TLS_RSA_WITH_AES_256_CBC_SHA,
