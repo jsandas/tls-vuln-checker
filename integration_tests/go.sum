@@ -1,5 +1,7 @@
 github.com/jsandas/debian-weakkeys v1.0.0 h1:nSxXCuF8wrELDuNhTWKWitP3iv4kgpmdIQx6c17IX2g=
 github.com/jsandas/debian-weakkeys v1.0.0/go.mod h1:Wcv4OCXavxUDYUAXJhEV9aruSNv4JBYumNf8H/utk6c=
+github.com/jsandas/debian-weakkeys v1.1.0 h1:xjHxrLQoIp5JbqkKDj8ycn2dZm5Nu3sULFdgxXsFHN0=
+github.com/jsandas/debian-weakkeys v1.1.0/go.mod h1:Wcv4OCXavxUDYUAXJhEV9aruSNv4JBYumNf8H/utk6c=
 github.com/jsandas/starttls-go v1.1.0 h1:NtXK4aUjLsGYjCvo6YMq3qCI/Iqu+FqrXXoWICgxdlo=
 github.com/jsandas/starttls-go v1.1.0/go.mod h1:8rDGnKnQzjlklSUrFapPjIruWb32Zi6Mq7sZrJ3XKHs=
 github.com/jsandas/tls-simulator v1.2.1 h1:hO+X29Xcu4k7yAFKWGVOT3HpbgONluLxZJnwin2JWPs=
