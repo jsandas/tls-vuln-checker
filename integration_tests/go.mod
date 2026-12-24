@@ -5,6 +5,7 @@ go 1.27.0
 replace github.com/jsandas/tls-vuln-checker/v2 => ../
 
 require (
+	github.com/jsandas/debian-weakkeys v1.0.0
 	github.com/jsandas/tls-simulator v1.2.1
 	github.com/jsandas/tls-vuln-checker/v2 v2.0.0-00010101000000-000000000000
 )

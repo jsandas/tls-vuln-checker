@@ -16,7 +16,7 @@ These tests validate vulnerability checks against multiple dockerized TLS endpoi
 - `tlsprofile_test.go` — validates `tlsprofile.Build` directly across HTTPS and STARTTLS endpoints.
 - `support_checks_test.go` — `RC4`, `BEAST`, `DROWN`, `POODLE (SSL)`, `CRIME`, `FREAK`, and `LOGJAM` via `CheckWithProfile`, plus an end-to-end `RC4.Check` smoke test.
 - `poodle_active_test.go`, `ccs_test.go`, `heartbleed_test.go` — profile-gated active probe suites using `CheckWithProfile`.
-- `debianweakkey_test.go` — Debian weak-key check via `CheckWithProfile` and end-to-end `Check(host, port)`.
+- `debianweakkey_test.go` — Debian weak-key check via `CheckWithProfile`, end-to-end `Check(host, port)`, and embedded `github.com/jsandas/debian-weakkeys` `FS()` against both known weak/good certificates and live endpoints.
 - `ticketbleed_test.go`, `clientreneg_test.go`, `robot_test.go`, `opossum_test.go` — standalone active probe suites.
 
 ## Run

@@ -36,7 +36,7 @@ Tests for the Heartbleed vulnerability by probing for TLS heartbeat support and 
 
 Detects weak Debian/OpenSSL RSA key material by hashing a public key's modulus and performing an $O(\log N)$ binary search against the sorted Debian weak-key blacklist files (`blacklist.RSA-{512,1024,2048,4096}`). Non-RSA keys and unsupported RSA key sizes report `no` with a structured `Signal` (`non_rsa_key`, `unsupported_key_size`, `weak_key_match`, `none`).
 
-> **Note**: This check uses blacklist files via `BlacklistFS`, `BlacklistDir`, the `WEAKKEY_PATH` environment variable, or `resources/weakkeys/` (relative to the working directory). Run `make setup-local` to download the blacklist files locally.
+> **Note**: This check uses blacklist files via `BlacklistFS`, `BlacklistDir`, the `WEAKKEY_PATH` environment variable, or `resources/weakkeys/` (relative to the working directory). Run `make setup-local` to download the blacklist files locally, or pass the opt-in embedded dataset module [`github.com/jsandas/debian-weakkeys`](https://github.com/jsandas/debian-weakkeys) to `BlacklistFS` (see [Embedded Debian Weak-Key Blacklists](#embedded-debian-weak-key-blacklists-optional)).
 
 ### RC4 (CVE-2013-2566)
 
@@ -180,6 +180,41 @@ func main() {
     }
 }
 ```
+
+### Embedded Debian Weak-Key Blacklists (Optional)
+
+The Debian weak-key dataset is intentionally kept out of `tls-vuln-checker`'s `go.mod` so consumers that do not need CVE-2008-0166 checks stay lightweight. To compile the blacklists directly into your binary without shipping files on disk:
+
+```bash
+go get github.com/jsandas/debian-weakkeys
+```
+
+```go
+package main
+
+import (
+    "fmt"
+    "os"
+
+    weakkeys "github.com/jsandas/debian-weakkeys"
+    "github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/debianweakkey"
+)
+
+func main() {
+    weakKeyCheck := &debianweakkey.DebianWeakKey{}
+    if os.Getenv("WEAKKEY_PATH") == "" {
+        weakKeyCheck.BlacklistFS = weakkeys.FS()
+    }
+
+    if err := weakKeyCheck.Check("example.com", "443"); err != nil {
+        fmt.Println("Weak key check failed:", err)
+        return
+    }
+    fmt.Printf("Weak key vulnerable? %s (%s)\n", weakKeyCheck.Vulnerable, weakKeyCheck.Signal)
+}
+```
+
+Checking `os.Getenv("WEAKKEY_PATH") == ""` preserves `WEAKKEY_PATH` as a runtime override since `BlacklistFS` takes precedence over `WEAKKEY_PATH`. `weakkeys.FS()` embeds the packed 10-byte binary records (~11.8 MB) and exposes an `io.ReaderAt`-backed `fs.FS`, so `debianweakkey` performs $O(\log N)$ binary search with no external files or runtime setup required.
 
 ## Security Considerations
 
