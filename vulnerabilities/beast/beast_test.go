@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"net"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -90,7 +93,7 @@ func TestCheckVulnerableWhenSSL30AndLegacyCBCSupported(t *testing.T) {
 	var check BEAST
 
 	for _, suite := range []uint16{0x0008, 0x0009, 0x0061, 0x0062, 0xC012} {
-		err := check.CheckWithProfile(&tlsprofile.Profile{
+		err := check.CheckWithProfile(context.Background(), &tlsprofile.Profile{
 			SupportedVersions: []uint16{ftls.VersionSSL30},
 			SupportedCipherSuites: map[uint16][]uint16{
 				ftls.VersionSSL30: {suite},
@@ -122,5 +125,60 @@ func TestCheckPropagatesProfilerError(t *testing.T) {
 
 	if check.Vulnerable != result.Error {
 		t.Fatalf("expected vulnerable=%s, got %s", result.Error, check.Vulnerable)
+	}
+}
+
+func TestCheckWithProfileNilAndCanceledAndStatus(t *testing.T) {
+	t.Parallel()
+
+	var check BEAST
+	if err := check.CheckWithProfile(context.Background(), nil); err == nil || check.Status() != result.Error {
+		t.Fatalf("expected error for nil profile, got err=%v status=%s", err, check.Status())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := check.CheckWithProfile(ctx, &tlsprofile.Profile{}); !errors.Is(err, context.Canceled) || check.Status() != result.Error {
+		t.Fatalf("expected context.Canceled, got err=%v status=%s", err, check.Status())
+	}
+}
+
+func TestCheckTransportWiring(t *testing.T) {
+	t.Parallel()
+
+	dialErr := errors.New("custom dial error")
+	var called atomic.Bool
+	check := BEAST{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			called.Store(true)
+
+			return nil, dialErr
+		},
+		Timeout: 2 * time.Second,
+	}
+
+	err := check.Check("example.com", "443")
+	if !called.Load() || !errors.Is(err, dialErr) || check.Status() != result.Error {
+		t.Fatalf("expected custom dial error, got called=%v err=%v status=%s", called.Load(), err, check.Status())
+	}
+
+	builderCalled := false
+	guarded := BEAST{
+		ProfileBuilder: func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			builderCalled = true
+
+			return nil, errors.New("should not run")
+		},
+	}
+	if err := guarded.CheckContext(context.Background(), "", "443"); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty host error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(context.Background(), "example.com", ""); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty port error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := guarded.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected canceled error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
 	}
 }

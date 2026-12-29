@@ -3,11 +3,14 @@ package poodlessl
 import (
 	"context"
 	"errors"
+	"net"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -56,7 +59,7 @@ func TestCheckWithProfileLegacyAndDHECBCSuites(t *testing.T) {
 			},
 		}
 
-		if err := check.CheckWithProfile(profile); err != nil {
+		if err := check.CheckWithProfile(context.Background(), profile); err != nil {
 			t.Fatalf("unexpected error for suite 0x%04x: %v", suite, err)
 		}
 
@@ -69,24 +72,29 @@ func TestCheckWithProfileLegacyAndDHECBCSuites(t *testing.T) {
 func TestCheckContextPropagatesContext(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	type ctxKey struct{}
+	ctx := context.WithValue(context.Background(), ctxKey{}, "marker")
 
-	var gotErr error
+	var gotVal any
 	check := POODLESSL{
 		ProfileBuilder: func(passedCtx context.Context, _, _ string) (*tlsprofile.Profile, error) {
-			gotErr = passedCtx.Err()
+			gotVal = passedCtx.Value(ctxKey{})
 
 			return &tlsprofile.Profile{}, nil
 		},
 	}
 
-	if err := check.CheckContext(ctx, "example.com", "443"); err != nil {
+	err := check.CheckContext(ctx, "example.com", "443")
+	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if !errors.Is(gotErr, context.Canceled) {
-		t.Fatalf("expected canceled context to be propagated, got %v", gotErr)
+	if check.Status() != result.NotVulnerable {
+		t.Fatalf("expected status=%s, got %s", result.NotVulnerable, check.Status())
+	}
+
+	if gotVal != "marker" {
+		t.Fatalf("expected context value to be propagated, got %v", gotVal)
 	}
 }
 
@@ -154,5 +162,52 @@ func TestCheckPropagatesProfilerError(t *testing.T) {
 
 	if check.Vulnerable != result.Error {
 		t.Fatalf("expected vulnerable=%s, got %s", result.Error, check.Vulnerable)
+	}
+}
+
+func TestCheckWithProfileNilAndCanceledAndTransport(t *testing.T) {
+	t.Parallel()
+
+	var check POODLESSL
+	if err := check.CheckWithProfile(context.Background(), nil); err == nil || check.Status() != result.Error {
+		t.Fatalf("expected error for nil profile, got err=%v status=%s", err, check.Status())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := check.CheckWithProfile(ctx, &tlsprofile.Profile{}); !errors.Is(err, context.Canceled) || check.Status() != result.Error {
+		t.Fatalf("expected context.Canceled, got err=%v status=%s", err, check.Status())
+	}
+
+	dialErr := errors.New("custom dial error")
+	var called atomic.Bool
+	transport := POODLESSL{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			called.Store(true)
+
+			return nil, dialErr
+		},
+		Timeout: 2 * time.Second,
+	}
+	if err := transport.Check("example.com", "443"); !called.Load() || !errors.Is(err, dialErr) || transport.Status() != result.Error {
+		t.Fatalf("expected custom dial error, got called=%v err=%v status=%s", called.Load(), err, transport.Status())
+	}
+
+	builderCalled := false
+	guarded := POODLESSL{
+		ProfileBuilder: func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			builderCalled = true
+
+			return nil, errors.New("should not run")
+		},
+	}
+	if err := guarded.CheckContext(context.Background(), "", "443"); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty host error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(context.Background(), "example.com", ""); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty port error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected canceled error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
 	}
 }

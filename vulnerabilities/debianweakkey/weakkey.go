@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
 	"os"
 	"slices"
 	"strconv"
@@ -26,8 +25,8 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -35,10 +34,14 @@ const (
 	defaultCheckTimeout  = 15 * time.Second
 	defaultBlacklistPath = "resources/weakkeys"
 
-	signalNone               = "none"
-	signalWeakKeyMatch       = "weak_key_match"
-	signalUnsupportedKeySize = "unsupported_key_size"
-	signalNonRSAKey          = "non_rsa_key"
+	// SignalNone indicates no weak-key match was detected.
+	SignalNone = "none"
+	// SignalWeakKeyMatch indicates the RSA modulus matched a Debian weak-key blacklist.
+	SignalWeakKeyMatch = "weak_key_match"
+	// SignalUnsupportedKeySize indicates the RSA key size has no Debian blacklist.
+	SignalUnsupportedKeySize = "unsupported_key_size"
+	// SignalNonRSAKey indicates the certificate uses a non-RSA public key.
+	SignalNonRSAKey = "non_rsa_key"
 
 	hashHexLen   = 20
 	lineLenLF    = hashHexLen + 1 // 20 hex chars + "\n"
@@ -65,6 +68,8 @@ var sslv3FallbackSuites = []uint16{
 	ftls.TLS_RSA_EXPORT_WITH_DES40_CBC_SHA,
 }
 
+var _ result.ProfileChecker = (*DebianWeakKey)(nil)
+
 // DebianWeakKey checks whether an RSA public key was generated with the
 // weak Debian OpenSSL PRNG (CVE-2008-0166).
 type DebianWeakKey struct {
@@ -73,11 +78,25 @@ type DebianWeakKey struct {
 	KeyType    string `json:"keyType,omitempty"`
 	KeySize    int    `json:"keySize,omitempty"`
 
-	BlacklistFS    fs.FS                                                                `json:"-"`
-	BlacklistDir   string                                                               `json:"-"`
-	ProfileBuilder tlsprofile.BuilderFunc                                               `json:"-"`
-	DialContext    func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
-	StartTLS       func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
+	BlacklistFS    fs.FS                  `json:"-"`
+	BlacklistDir   string                 `json:"-"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+	DialContext    result.DialFunc        `json:"-"`
+	StartTLS       result.StartTLSFunc    `json:"-"`
+	Timeout        time.Duration          `json:"-"`
+}
+
+// Status returns the result status string for the check.
+func (w *DebianWeakKey) Status() string {
+	return w.Vulnerable
+}
+
+func (w *DebianWeakKey) checkTimeout() time.Duration {
+	if w != nil && w.Timeout > 0 {
+		return w.Timeout
+	}
+
+	return defaultCheckTimeout
 }
 
 func (w *DebianWeakKey) reset() {
@@ -91,7 +110,7 @@ func (w *DebianWeakKey) reset() {
 func (w *DebianWeakKey) fail() {
 	w.reset()
 	w.Vulnerable = result.Error
-	w.Signal = signalNone
+	w.Signal = SignalNone
 }
 
 // CheckPublicKey checks pub against the Debian weak-key blacklists without
@@ -118,7 +137,7 @@ func (w *DebianWeakKey) CheckPublicKey(pub crypto.PublicKey) error {
 
 		if !slices.Contains(supportedKeySizes, w.KeySize) {
 			w.Vulnerable = result.NotVulnerable
-			w.Signal = signalUnsupportedKeySize
+			w.Signal = SignalUnsupportedKeySize
 
 			return nil
 		}
@@ -137,13 +156,13 @@ func (w *DebianWeakKey) CheckPublicKey(pub crypto.PublicKey) error {
 
 		if matched {
 			w.Vulnerable = result.Vulnerable
-			w.Signal = signalWeakKeyMatch
+			w.Signal = SignalWeakKeyMatch
 
 			return nil
 		}
 
 		w.Vulnerable = result.NotVulnerable
-		w.Signal = signalNone
+		w.Signal = SignalNone
 
 		return nil
 
@@ -153,7 +172,7 @@ func (w *DebianWeakKey) CheckPublicKey(pub crypto.PublicKey) error {
 			w.KeySize = key.Curve.Params().BitSize
 		}
 		w.Vulnerable = result.NotVulnerable
-		w.Signal = signalNonRSAKey
+		w.Signal = SignalNonRSAKey
 
 		return nil
 
@@ -161,21 +180,21 @@ func (w *DebianWeakKey) CheckPublicKey(pub crypto.PublicKey) error {
 		w.KeyType = "Ed25519"
 		w.KeySize = len(key) * 8
 		w.Vulnerable = result.NotVulnerable
-		w.Signal = signalNonRSAKey
+		w.Signal = SignalNonRSAKey
 
 		return nil
 
 	case *ecdh.PublicKey:
 		w.KeyType = "ECDH"
 		w.Vulnerable = result.NotVulnerable
-		w.Signal = signalNonRSAKey
+		w.Signal = SignalNonRSAKey
 
 		return nil
 
 	default:
 		w.KeyType = fmt.Sprintf("%T", pub)
 		w.Vulnerable = result.NotVulnerable
-		w.Signal = signalNonRSAKey
+		w.Signal = SignalNonRSAKey
 
 		return nil
 	}
@@ -194,7 +213,15 @@ func (w *DebianWeakKey) CheckCertificate(cert *x509.Certificate) error {
 
 // CheckWithProfile evaluates the leaf certificate captured in profile with zero
 // extra network round-trips.
-func (w *DebianWeakKey) CheckWithProfile(profile *tlsprofile.Profile) error {
+func (w *DebianWeakKey) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
+	w.reset()
+
+	if err := ctx.Err(); err != nil {
+		w.fail()
+
+		return err
+	}
+
 	if profile == nil {
 		w.fail()
 
@@ -213,7 +240,7 @@ func (w *DebianWeakKey) CheckWithProfile(profile *tlsprofile.Profile) error {
 
 // Check fetches the server's leaf certificate and checks it for CVE-2008-0166.
 func (w *DebianWeakKey) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), w.checkTimeout())
 	defer cancel()
 
 	return w.CheckContext(ctx, host, port)
@@ -222,6 +249,20 @@ func (w *DebianWeakKey) Check(host, port string) error {
 // CheckContext fetches the server's leaf certificate using ctx (or reuses
 // ProfileBuilder if configured) and checks it for CVE-2008-0166.
 func (w *DebianWeakKey) CheckContext(ctx context.Context, host, port string) error {
+	w.reset()
+
+	if host == "" || port == "" {
+		w.fail()
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		w.fail()
+
+		return err
+	}
+
 	if w.ProfileBuilder != nil {
 		profile, err := w.ProfileBuilder(ctx, host, port)
 		if err != nil {
@@ -230,13 +271,7 @@ func (w *DebianWeakKey) CheckContext(ctx context.Context, host, port string) err
 			return err
 		}
 
-		return w.CheckWithProfile(profile)
-	}
-
-	if host == "" || port == "" {
-		w.fail()
-
-		return errors.New("host and port are required")
+		return w.CheckWithProfile(ctx, profile)
 	}
 
 	cert, err := w.fetchLeafCertificate(ctx, host, port)

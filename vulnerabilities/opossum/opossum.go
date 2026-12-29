@@ -11,8 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 const (
@@ -21,25 +22,58 @@ const (
 )
 
 const (
-	protocolHTTP        = "http"
-	protocolSMTP        = "smtp"
-	protocolIMAP        = "imap"
-	protocolPOP3        = "pop3"
-	protocolFTP         = "ftp"
-	protocolImplicitTLS = "implicit_tls"
+	// ProtocolHTTP indicates HTTP Upgrade: TLS/* probing was performed.
+	ProtocolHTTP = "http"
+	// ProtocolSMTP indicates SMTP STARTTLS desynchronization probing was performed.
+	ProtocolSMTP = "smtp"
+	// ProtocolIMAP indicates IMAP STARTTLS desynchronization probing was performed.
+	ProtocolIMAP = "imap"
+	// ProtocolPOP3 indicates POP3 STLS desynchronization probing was performed.
+	ProtocolPOP3 = "pop3"
+	// ProtocolFTP indicates FTP AUTH TLS desynchronization probing was performed.
+	ProtocolFTP = "ftp"
+	// ProtocolImplicitTLS indicates the endpoint speaks implicit TLS only.
+	ProtocolImplicitTLS = "implicit_tls"
 
-	signalNone                     = "none"
-	signalImplicitTLSOnly          = "implicit_tls_only"
-	signalHTTPTLSUpgrade           = "http_tls_upgrade"
-	signalSTARTTLSCommandInjection = "starttls_command_injection"
+	// SignalNone indicates no Opossum signal was detected.
+	SignalNone = "none"
+	// SignalImplicitTLSOnly indicates the endpoint rejected plaintext upgrade because it uses implicit TLS.
+	SignalImplicitTLSOnly = "implicit_tls_only"
+	// SignalHTTPTLSUpgrade indicates the endpoint accepted HTTP Upgrade: TLS/* and completed a TLS handshake.
+	SignalHTTPTLSUpgrade = "http_tls_upgrade"
+	// SignalSTARTTLSCommandInjection indicates a pipelined command executed inside the upgraded TLS session.
+	SignalSTARTTLSCommandInjection = "starttls_command_injection"
 )
+
+var _ result.ProfileChecker = (*Opossum)(nil)
 
 // Opossum checks for opportunistic TLS upgrade / desynchronization exposure (CVE-2025-49812).
 type Opossum struct {
-	Vulnerable  string                                                               `json:"vulnerable"`
-	Protocol    string                                                               `json:"protocol,omitempty"`
-	Signal      string                                                               `json:"signal,omitempty"`
-	DialContext func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
+	Vulnerable     string                 `json:"vulnerable"`
+	Protocol       string                 `json:"protocol,omitempty"`
+	Signal         string                 `json:"signal,omitempty"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+	DialContext    result.DialFunc        `json:"-"`
+	Timeout        time.Duration          `json:"-"`
+}
+
+// Status returns the result status string for the check.
+func (o *Opossum) Status() string {
+	return o.Vulnerable
+}
+
+func (o *Opossum) reset() {
+	o.Vulnerable = ""
+	o.Protocol = ""
+	o.Signal = ""
+}
+
+func (o *Opossum) checkTimeout() time.Duration {
+	if o != nil && o.Timeout > 0 {
+		return o.Timeout
+	}
+
+	return defaultCheckTimeout
 }
 
 func (o *Opossum) dialFunc() func(context.Context, string, string) (net.Conn, error) {
@@ -52,20 +86,77 @@ func (o *Opossum) dialFunc() func(context.Context, string, string) (net.Conn, er
 
 // Check probes the target for HTTP Upgrade: TLS/* acceptance or STARTTLS command injection.
 func (o *Opossum) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), o.checkTimeout())
 	defer cancel()
 
 	return o.CheckContext(ctx, host, port)
 }
 
 // CheckContext executes the Opossum check using ctx for cancellation and deadlines.
+// For plaintext HTTP endpoints (such as port 80), leave ProfileBuilder nil; setting
+// ProfileBuilder causes CheckContext to attempt TLS profiling before probing.
 func (o *Opossum) CheckContext(ctx context.Context, host, port string) error {
+	o.reset()
+
+	if host == "" || port == "" {
+		o.Vulnerable = result.Error
+		o.Signal = SignalNone
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		o.Vulnerable = result.Error
+		o.Signal = SignalNone
+
+		return err
+	}
+
+	if o.ProfileBuilder != nil {
+		profile, err := o.ProfileBuilder(ctx, host, port)
+		if err != nil {
+			o.Vulnerable = result.Error
+			o.Signal = SignalNone
+
+			return err
+		}
+
+		return o.CheckWithProfile(ctx, profile)
+	}
+
+	return o.runProbe(ctx, host, port)
+}
+
+// CheckWithProfile validates profile and runs the Opossum probe against profile.Host and profile.Port.
+// Note: plaintext HTTP endpoints (such as port 80) cannot produce a TLS profile and should call
+// CheckContext directly with ProfileBuilder left nil.
+func (o *Opossum) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
+	o.reset()
+
+	if err := ctx.Err(); err != nil {
+		o.Vulnerable = result.Error
+		o.Signal = SignalNone
+
+		return err
+	}
+
+	if profile == nil || profile.Host == "" || profile.Port == "" {
+		o.Vulnerable = result.Error
+		o.Signal = SignalNone
+
+		return errors.New("valid TLS profile with host and port is required")
+	}
+
+	return o.runProbe(ctx, profile.Host, profile.Port)
+}
+
+func (o *Opossum) runProbe(ctx context.Context, host, port string) error {
 	switch port {
 	case "25", "587":
 		return o.checkSMTP(ctx, host, port)
 	case "143":
 		return o.checkSTARTTLSDesync(ctx, host, port, starttlsSpec{
-			protocol:      protocolIMAP,
+			protocol:      ProtocolIMAP,
 			greetPrefix:   "* ",
 			pipelinedCmds: "a001 STARTTLS\r\na002 NOOP\r\n",
 			acceptPrefix:  "a001 OK ",
@@ -73,7 +164,7 @@ func (o *Opossum) CheckContext(ctx context.Context, host, port string) error {
 		})
 	case "110":
 		return o.checkSTARTTLSDesync(ctx, host, port, starttlsSpec{
-			protocol:      protocolPOP3,
+			protocol:      ProtocolPOP3,
 			greetPrefix:   "+OK ",
 			pipelinedCmds: "STLS\r\nNOOP\r\n",
 			acceptPrefix:  "+OK ",
@@ -81,7 +172,7 @@ func (o *Opossum) CheckContext(ctx context.Context, host, port string) error {
 		})
 	case "21":
 		return o.checkSTARTTLSDesync(ctx, host, port, starttlsSpec{
-			protocol:      protocolFTP,
+			protocol:      ProtocolFTP,
 			greetPrefix:   "220 ",
 			pipelinedCmds: "AUTH TLS\r\nNOOP\r\n",
 			acceptPrefix:  "234 ",
@@ -101,8 +192,8 @@ type starttlsSpec struct {
 }
 
 func (o *Opossum) checkSMTP(ctx context.Context, host, port string) error {
-	o.Protocol = protocolSMTP
-	o.Signal = signalNone
+	o.Protocol = ProtocolSMTP
+	o.Signal = SignalNone
 
 	conn, err := o.dialFunc()(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
@@ -145,7 +236,7 @@ func (o *Opossum) checkSMTP(ctx context.Context, host, port string) error {
 	}
 
 	return o.runSTARTTLSPipelineProbe(ctx, conn, reader, host, starttlsSpec{
-		protocol:      protocolSMTP,
+		protocol:      ProtocolSMTP,
 		pipelinedCmds: "STARTTLS\r\nNOOP\r\n",
 		acceptPrefix:  "220 ",
 		injectPrefix:  "250",
@@ -180,7 +271,7 @@ func readSMTPEHLO(reader *bufio.Reader) (bool, error) {
 
 func (o *Opossum) checkSTARTTLSDesync(ctx context.Context, host, port string, spec starttlsSpec) error {
 	o.Protocol = spec.protocol
-	o.Signal = signalNone
+	o.Signal = SignalNone
 
 	conn, err := o.dialFunc()(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
@@ -267,7 +358,7 @@ func (o *Opossum) runSTARTTLSPipelineProbe(
 
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(reply)), strings.ToUpper(spec.injectPrefix)) {
 		o.Vulnerable = result.Vulnerable
-		o.Signal = signalSTARTTLSCommandInjection
+		o.Signal = SignalSTARTTLSCommandInjection
 
 		return nil
 	}
@@ -291,14 +382,14 @@ func waitForGreeting(reader *bufio.Reader, prefix string) error {
 }
 
 func (o *Opossum) checkHTTPUpgrade(ctx context.Context, host, port string) error {
-	o.Protocol = protocolHTTP
-	o.Signal = signalNone
+	o.Protocol = ProtocolHTTP
+	o.Signal = SignalNone
 
 	status, headers, upgradedConn, implicitTLS, err := o.tryHTTPUpgrade(ctx, host, port, "TLS/1.3, TLS/1.2, TLS/1.1, TLS/1.0")
 	if implicitTLS {
 		o.Vulnerable = result.NotVulnerable
-		o.Protocol = protocolImplicitTLS
-		o.Signal = signalImplicitTLSOnly
+		o.Protocol = ProtocolImplicitTLS
+		o.Signal = SignalImplicitTLSOnly
 
 		return nil
 	}
@@ -320,8 +411,8 @@ func (o *Opossum) checkHTTPUpgrade(ctx context.Context, host, port string) error
 	status, headers, upgradedConn, implicitTLS, err = o.tryHTTPUpgrade(ctx, host, port, "TLS/1.0")
 	if implicitTLS {
 		o.Vulnerable = result.NotVulnerable
-		o.Protocol = protocolImplicitTLS
-		o.Signal = signalImplicitTLSOnly
+		o.Protocol = ProtocolImplicitTLS
+		o.Signal = SignalImplicitTLSOnly
 
 		return nil
 	}
@@ -408,13 +499,13 @@ func (o *Opossum) verifyTLSUpgrade(ctx context.Context, host string, conn net.Co
 
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		o.Vulnerable = result.NotVulnerable
-		o.Signal = signalNone
+		o.Signal = SignalNone
 
 		return nil
 	}
 
 	o.Vulnerable = result.Vulnerable
-	o.Signal = signalHTTPTLSUpgrade
+	o.Signal = SignalHTTPTLSUpgrade
 
 	return nil
 }

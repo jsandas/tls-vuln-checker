@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/opossum"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 )
 
 func TestOpossum(t *testing.T) {
@@ -16,17 +17,17 @@ func TestOpossum(t *testing.T) {
 	}{
 		{
 			endpoint: epPatchedTLS12TLS13,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "nginx 1.30.0 on port 443 is implicit TLS only and does not perform HTTP Upgrade: TLS/*",
 		},
 		{
 			endpoint: epPostfixSMTP,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "Postfix 2.11.0 SMTP STARTTLS rejects pipelined commands across STARTTLS",
 		},
 		{
 			endpoint: epPostfixSubmission,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "Postfix 2.11.0 submission STARTTLS rejects pipelined commands across STARTTLS",
 		},
 	}

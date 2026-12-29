@@ -981,7 +981,11 @@ func TestRunCheckAndDefaults(t *testing.T) {
 	called := false
 	res, err := RunCheck(context.Background(), "example.com", "443", KindZombiePOODLE,
 		func(context.Context, string, string) (*tlsprofile.Profile, error) {
-			return &tlsprofile.Profile{SupportedVersions: []uint16{tls.VersionTLS13}}, nil
+			return &tlsprofile.Profile{
+				Host:              "example.com",
+				Port:              "443",
+				SupportedVersions: []uint16{tls.VersionTLS13},
+			}, nil
 		},
 		func(context.Context, string, string, *tlsprofile.Profile, OracleKind) (bool, error) {
 			called = true
@@ -1018,9 +1022,45 @@ func TestRunCheckAndDefaults(t *testing.T) {
 		t.Fatalf("expected (error, err), got (%s, %v)", res, err)
 	}
 
-	// RunCheckWithProfile with nil probeVariant exercises DefaultVariantProbe safely via canceled ctx.
+	// RunCheck rejects empty host/port and pre-canceled ctx before invoking buildProfile.
+	builderCalled := false
+	guardBuilder := func(context.Context, string, string) (*tlsprofile.Profile, error) {
+		builderCalled = true
+
+		return cbcProf, nil
+	}
+	if res, err := RunCheck(context.Background(), "", "443", KindPOODLETLS, guardBuilder, nil); err == nil || res != ResultError || builderCalled {
+		t.Fatalf("expected (error, err) for empty host without calling builder, got (%s, %v, called=%v)", res, err, builderCalled)
+	}
+	if res, err := RunCheck(context.Background(), "example.com", "", KindPOODLETLS, guardBuilder, nil); err == nil || res != ResultError || builderCalled {
+		t.Fatalf("expected (error, err) for empty port without calling builder, got (%s, %v, called=%v)", res, err, builderCalled)
+	}
+	canceledCtx, cancelRun := context.WithCancel(context.Background())
+	cancelRun()
+	if res, err := RunCheck(canceledCtx, "example.com", "443", KindPOODLETLS, guardBuilder, nil); !errors.Is(err, context.Canceled) || res != ResultError || builderCalled {
+		t.Fatalf("expected (error, canceled) without calling builder, got (%s, %v, called=%v)", res, err, builderCalled)
+	}
+
+	// RunCheckWithProfile rejects nil profile, empty host/port, and pre-canceled ctx.
+	if res, err := RunCheckWithProfile(context.Background(), nil, KindPOODLETLS, nil); err == nil || res != ResultError {
+		t.Fatalf("expected (error, err) for nil profile, got (%s, %v)", res, err)
+	}
+	if res, err := RunCheckWithProfile(context.Background(), &tlsprofile.Profile{Port: "443"}, KindPOODLETLS, nil); err == nil || res != ResultError {
+		t.Fatalf("expected (error, err) for empty host profile, got (%s, %v)", res, err)
+	}
+	if res, err := RunCheckWithProfile(context.Background(), &tlsprofile.Profile{Host: "example.com"}, KindPOODLETLS, nil); err == nil || res != ResultError {
+		t.Fatalf("expected (error, err) for empty port profile, got (%s, %v)", res, err)
+	}
+
+	// RunCheckWithProfile checks ctx.Err() even when profile is non-CBC.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+	nonCBC := &tlsprofile.Profile{Host: "example.com", Port: "443", SupportedVersions: []uint16{tls.VersionTLS13}}
+	if res, err := RunCheckWithProfile(ctx, nonCBC, KindPOODLETLS, nil); !errors.Is(err, context.Canceled) || res != ResultError {
+		t.Fatalf("expected (error, canceled) for non-CBC profile, got (%s, %v)", res, err)
+	}
+
+	// RunCheckWithProfile with nil probeVariant exercises DefaultVariantProbe safely via canceled ctx.
 	if res, err := RunCheckWithProfile(ctx, cbcProf, KindPOODLETLS, nil); !errors.Is(err, context.Canceled) || res != ResultError {
 		t.Fatalf("expected (error, canceled), got (%s, %v)", res, err)
 	}

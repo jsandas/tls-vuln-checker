@@ -3,6 +3,7 @@
 package integrationtests
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/pem"
 	"os"
@@ -12,6 +13,7 @@ import (
 	weakkeys "github.com/jsandas/debian-weakkeys"
 
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/debianweakkey"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 )
 
 const weak1024PEM = `
@@ -133,11 +135,11 @@ func TestDebianWeakKey(t *testing.T) {
 			var check debianweakkey.DebianWeakKey
 			configureWeakKeyBlacklist(&check)
 
-			if err := check.CheckWithProfile(profile); err != nil {
+			if err := check.CheckWithProfile(context.Background(), profile); err != nil {
 				t.Fatalf("debianweakkey check failed: %v", err)
 			}
 
-			assertVuln(t, ep.name, check.Vulnerable, "no", "test fixture certificate should not be a known Debian weak key")
+			assertVuln(t, ep.name, check.Vulnerable, result.NotVulnerable, "test fixture certificate should not be a known Debian weak key")
 			if check.KeyType == "" || check.KeySize <= 0 {
 				t.Errorf("expected populated KeyType and KeySize, got type=%q size=%d", check.KeyType, check.KeySize)
 			}
@@ -157,7 +159,7 @@ func TestDebianWeakKeyEndToEnd(t *testing.T) {
 		t.Fatalf("debianweakkey end-to-end check failed: %v", err)
 	}
 
-	assertVuln(t, "debianweakkey_e2e_"+epPatchedTLS12TLS13.name, check.Vulnerable, "no",
+	assertVuln(t, "debianweakkey_e2e_"+epPatchedTLS12TLS13.name, check.Vulnerable, result.NotVulnerable,
 		"smoke test confirming 1-RTT Check() extracts certificate and checks blacklist")
 }
 
@@ -178,24 +180,24 @@ func TestDebianWeakKeyEmbeddedFS(t *testing.T) {
 			{
 				name:     "weak_rsa_1024",
 				certPEM:  weak1024PEM,
-				wantVuln: "yes",
-				wantSig:  "weak_key_match",
+				wantVuln: result.Vulnerable,
+				wantSig:  debianweakkey.SignalWeakKeyMatch,
 				wantType: "RSA",
 				wantSize: 1024,
 			},
 			{
 				name:     "weak_rsa_2048",
 				certPEM:  weak2048PEM,
-				wantVuln: "yes",
-				wantSig:  "weak_key_match",
+				wantVuln: result.Vulnerable,
+				wantSig:  debianweakkey.SignalWeakKeyMatch,
 				wantType: "RSA",
 				wantSize: 2048,
 			},
 			{
 				name:     "good_rsa_2048",
 				certPEM:  good2048PEM,
-				wantVuln: "no",
-				wantSig:  "none",
+				wantVuln: result.NotVulnerable,
+				wantSig:  debianweakkey.SignalNone,
 				wantType: "RSA",
 				wantSize: 2048,
 			},
@@ -233,7 +235,7 @@ func TestDebianWeakKeyEmbeddedFS(t *testing.T) {
 		if err := check.Check(host, port); err != nil {
 			t.Fatalf("debianweakkey embedded FS Check() failed: %v", err)
 		}
-		assertVuln(t, "debianweakkey_embedded_e2e_"+epPatchedTLS12TLS13.name, check.Vulnerable, "no",
+		assertVuln(t, "debianweakkey_embedded_e2e_"+epPatchedTLS12TLS13.name, check.Vulnerable, result.NotVulnerable,
 			"test fixture certificate should not be a known Debian weak key")
 		if check.KeyType == "" || check.KeySize <= 0 {
 			t.Errorf("expected populated KeyType and KeySize, got type=%q size=%d", check.KeyType, check.KeySize)
@@ -243,10 +245,10 @@ func TestDebianWeakKeyEmbeddedFS(t *testing.T) {
 		smtpCheck := debianweakkey.DebianWeakKey{
 			BlacklistFS: weakkeys.FS(),
 		}
-		if err := smtpCheck.CheckWithProfile(profile); err != nil {
+		if err := smtpCheck.CheckWithProfile(context.Background(), profile); err != nil {
 			t.Fatalf("debianweakkey embedded FS CheckWithProfile() failed: %v", err)
 		}
-		assertVuln(t, "debianweakkey_embedded_profile_"+epPostfixSMTP.name, smtpCheck.Vulnerable, "no",
+		assertVuln(t, "debianweakkey_embedded_profile_"+epPostfixSMTP.name, smtpCheck.Vulnerable, result.NotVulnerable,
 			"test fixture certificate should not be a known Debian weak key")
 		if smtpCheck.KeyType == "" || smtpCheck.KeySize <= 0 {
 			t.Errorf("expected populated KeyType and KeySize, got type=%q size=%d", smtpCheck.KeyType, smtpCheck.KeySize)

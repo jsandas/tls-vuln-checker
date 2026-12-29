@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -14,9 +15,9 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -543,4 +544,75 @@ func TestHeartbleedAdditionalCoverage(t *testing.T) {
 			t.Fatalf("expected no/nil after max non-heartbeat records, got %s/%v", got, err)
 		}
 	})
+}
+
+func TestJSONTagCanceledAndTimeoutWiring(t *testing.T) {
+	t.Parallel()
+
+	// ExtensionEnabled marshals as "extensionEnabled", not "extension".
+	hb := Heartbleed{Vulnerable: result.Vulnerable, ExtensionEnabled: true}
+	raw, err := json.Marshal(hb)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if _, hasOld := m["extension"]; hasOld {
+		t.Fatalf("unexpected legacy 'extension' key in JSON: %s", string(raw))
+	}
+	if v, hasNew := m["extensionEnabled"]; !hasNew || v != true {
+		t.Fatalf("expected extensionEnabled=true in JSON, got %s", string(raw))
+	}
+
+	// Pre-canceled context resets ExtensionEnabled and sets Error.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := hb.CheckWithProfile(ctx, profileForVersion("example.com", "443", ftls.VersionTLS12, nil)); !errors.Is(err, context.Canceled) || hb.Status() != result.Error || hb.ExtensionEnabled {
+		t.Fatalf("expected reset context.Canceled, got err=%v state=%+v", err, hb)
+	}
+
+	// Timeout wiring and fallback Profiler creation.
+	want := 250 * time.Millisecond
+	var hasDeadline bool
+	var remaining time.Duration
+	withTimeout := Heartbleed{
+		Timeout: want,
+		ProfileBuilder: func(ctx context.Context, _, _ string) (*tlsprofile.Profile, error) {
+			dl, ok := ctx.Deadline()
+			hasDeadline = ok
+			remaining = time.Until(dl)
+
+			return nil, errors.New("stop")
+		},
+	}
+	_ = withTimeout.Check("example.com", "443")
+	if !hasDeadline || remaining <= 0 || remaining > want+100*time.Millisecond {
+		t.Fatalf("expected deadline near %v, got has=%v remaining=%v", want, hasDeadline, remaining)
+	}
+
+	// Upfront host/port and canceled ctx validation runs before ProfileBuilder.
+	builderCalled := false
+	guarded := Heartbleed{
+		ProfileBuilder: func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			builderCalled = true
+
+			return nil, errors.New("should not run")
+		},
+	}
+	if err := guarded.CheckContext(context.Background(), "", "443"); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty host error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(context.Background(), "example.com", ""); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty port error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected canceled error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+
+	fallback := Heartbleed{Timeout: 50 * time.Millisecond}
+	if fallback.profileBuilderFunc() == nil {
+		t.Fatal("expected non-nil fallback profile builder")
+	}
 }

@@ -14,9 +14,10 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 func TestCheckModes(t *testing.T) {
@@ -30,7 +31,7 @@ func TestCheckModes(t *testing.T) {
 				return probeOutcome{
 					accepted:          true,
 					secureReneg:       true,
-					renegotiationMode: modeSecureClientInitiated,
+					renegotiationMode: ModeSecureClientInitiated,
 				}, nil
 			},
 		}
@@ -38,7 +39,7 @@ func TestCheckModes(t *testing.T) {
 		if err := check.Check("example.com", "443"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.Vulnerable || !check.SecureRenegotiation || check.RenegotiationMode != modeSecureClientInitiated {
+		if check.Vulnerable != result.Vulnerable || !check.SecureRenegotiation || check.RenegotiationMode != ModeSecureClientInitiated {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -51,7 +52,7 @@ func TestCheckModes(t *testing.T) {
 				return probeOutcome{
 					accepted:          true,
 					secureReneg:       false,
-					renegotiationMode: modeInsecureClientInitiated,
+					renegotiationMode: ModeInsecureClientInitiated,
 				}, nil
 			},
 		}
@@ -59,7 +60,7 @@ func TestCheckModes(t *testing.T) {
 		if err := check.Check("example.com", "443"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.Vulnerable || check.SecureRenegotiation || check.RenegotiationMode != modeInsecureClientInitiated {
+		if check.Vulnerable != result.Vulnerable || check.SecureRenegotiation || check.RenegotiationMode != ModeInsecureClientInitiated {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -69,14 +70,14 @@ func TestCheckModes(t *testing.T) {
 
 		check := ClientInitiatedRenegotiation{
 			probe: func(context.Context, string, string) (probeOutcome, error) {
-				return probeOutcome{accepted: false, secureReneg: true, renegotiationMode: modeNone}, nil
+				return probeOutcome{accepted: false, secureReneg: true, renegotiationMode: ModeNone}, nil
 			},
 		}
 
 		if err := check.Check("example.com", "443"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.NotVulnerable || !check.SecureRenegotiation || check.RenegotiationMode != modeNone {
+		if check.Vulnerable != result.NotVulnerable || !check.SecureRenegotiation || check.RenegotiationMode != ModeNone {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -93,7 +94,7 @@ func TestCheckModes(t *testing.T) {
 		if err := check.Check("example.com", "443"); err == nil {
 			t.Fatal("expected error")
 		}
-		if check.Vulnerable != result.Error || check.RenegotiationMode != modeNone {
+		if check.Vulnerable != result.Error || check.RenegotiationMode != ModeNone {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -375,7 +376,7 @@ func TestProbeRenegotiationEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.NotVulnerable || !check.SecureRenegotiation || check.RenegotiationMode != modeNone {
+		if check.Vulnerable != result.NotVulnerable || !check.SecureRenegotiation || check.RenegotiationMode != ModeNone {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -456,7 +457,7 @@ func TestProbeRenegotiationEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.Vulnerable || !check.SecureRenegotiation || check.RenegotiationMode != modeSecureClientInitiated {
+		if check.Vulnerable != result.Vulnerable || !check.SecureRenegotiation || check.RenegotiationMode != ModeSecureClientInitiated {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -475,7 +476,7 @@ func TestProbeRenegotiationEndToEnd(t *testing.T) {
 		if err := check.Check("example.com", "443"); err != nil {
 			t.Fatalf("expected nil error on TLS alert, got %v", err)
 		}
-		if check.Vulnerable != result.NotVulnerable || check.RenegotiationMode != modeNone {
+		if check.Vulnerable != result.NotVulnerable || check.RenegotiationMode != ModeNone {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -661,5 +662,81 @@ func TestClientRenegHelpers(t *testing.T) {
 	accepted, err = readRenegotiationReply(&testutil.StubConn{Data: rec}, client)
 	if err != nil || !accepted {
 		t.Fatalf("expected (true, nil), got (%v, %v)", accepted, err)
+	}
+}
+
+func TestCheckConsistencyAndProfileBehavior(t *testing.T) {
+	t.Parallel()
+
+	// Seed metadata then verify empty host/port and canceled ctx reset it.
+	cr := ClientInitiatedRenegotiation{
+		Vulnerable:          result.Vulnerable,
+		SecureRenegotiation: true,
+		RenegotiationMode:   ModeSecureClientInitiated,
+	}
+	if err := cr.CheckContext(context.Background(), "", "443"); err == nil || cr.Status() != result.Error || cr.SecureRenegotiation || cr.RenegotiationMode != ModeNone {
+		t.Fatalf("expected reset error for empty host, got err=%v state=%+v", err, cr)
+	}
+	if err := cr.CheckContext(context.Background(), "example.com", ""); err == nil || cr.Status() != result.Error {
+		t.Fatalf("expected error for empty port, got err=%v status=%s", err, cr.Status())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := cr.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) || cr.Status() != result.Error || cr.RenegotiationMode != ModeNone {
+		t.Fatalf("expected context.Canceled, got err=%v state=%+v", err, cr)
+	}
+	if err := cr.CheckWithProfile(ctx, &tlsprofile.Profile{Host: "example.com", Port: "443"}); !errors.Is(err, context.Canceled) || cr.Status() != result.Error {
+		t.Fatalf("expected context.Canceled from CheckWithProfile, got err=%v status=%s", err, cr.Status())
+	}
+	if err := cr.CheckWithProfile(context.Background(), nil); err == nil || cr.Status() != result.Error || cr.RenegotiationMode != ModeNone {
+		t.Fatalf("expected error for nil profile, got err=%v state=%+v", err, cr)
+	}
+	if err := cr.CheckWithProfile(context.Background(), &tlsprofile.Profile{Port: "443"}); err == nil || cr.Status() != result.Error || cr.RenegotiationMode != ModeNone {
+		t.Fatalf("expected error for empty host profile, got err=%v state=%+v", err, cr)
+	}
+	if err := cr.CheckWithProfile(context.Background(), &tlsprofile.Profile{Host: "example.com"}); err == nil || cr.Status() != result.Error || cr.RenegotiationMode != ModeNone {
+		t.Fatalf("expected error for empty port profile, got err=%v state=%+v", err, cr)
+	}
+
+	// TLS 1.3-only profile short-circuits without probing.
+	probeCalled := false
+	crProbe := ClientInitiatedRenegotiation{
+		probe: func(context.Context, string, string) (probeOutcome, error) {
+			probeCalled = true
+
+			return probeOutcome{accepted: true, secureReneg: true, renegotiationMode: ModeSecureClientInitiated}, nil
+		},
+	}
+	if err := crProbe.CheckWithProfile(context.Background(), &tlsprofile.Profile{
+		Host:              "example.com",
+		Port:              "443",
+		SupportedVersions: []uint16{ftls.VersionTLS13},
+	}); err != nil || crProbe.Status() != result.NotVulnerable || crProbe.RenegotiationMode != ModeNone || probeCalled {
+		t.Fatalf("expected TLS 1.3 short-circuit, got err=%v state=%+v called=%v", err, crProbe, probeCalled)
+	}
+
+	// TLS 1.2 profile via ProfileBuilder delegates without recursion and applies Timeout.
+	crBuilder := ClientInitiatedRenegotiation{
+		Timeout: 250 * time.Millisecond,
+		ProfileBuilder: func(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
+			if _, ok := ctx.Deadline(); !ok {
+				return nil, errors.New("expected deadline from Check")
+			}
+
+			return &tlsprofile.Profile{
+				Host:              host,
+				Port:              port,
+				SupportedVersions: []uint16{ftls.VersionTLS12},
+			}, nil
+		},
+		probe: func(context.Context, string, string) (probeOutcome, error) {
+			probeCalled = true
+
+			return probeOutcome{accepted: true, secureReneg: true, renegotiationMode: ModeSecureClientInitiated}, nil
+		},
+	}
+	if err := crBuilder.Check("example.com", "443"); err != nil || !probeCalled || crBuilder.Status() != result.Vulnerable || crBuilder.RenegotiationMode != ModeSecureClientInitiated {
+		t.Fatalf("expected vulnerable via ProfileBuilder, got err=%v called=%v state=%+v", err, probeCalled, crBuilder)
 	}
 }

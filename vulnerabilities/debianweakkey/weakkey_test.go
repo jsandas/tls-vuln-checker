@@ -25,9 +25,9 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -154,7 +154,7 @@ func TestRealWeakkeyFiles(t *testing.T) {
 		if err := r.CheckCertificate(mustParseCert(t, weak1024)); err != nil {
 			t.Fatalf("CheckCertificate failed: %v", err)
 		}
-		if r.Vulnerable != result.Vulnerable || r.Signal != signalWeakKeyMatch || r.KeyType != "RSA" || r.KeySize != 1024 {
+		if r.Vulnerable != result.Vulnerable || r.Signal != SignalWeakKeyMatch || r.KeyType != "RSA" || r.KeySize != 1024 {
 			t.Fatalf("unexpected result: %+v", r)
 		}
 	})
@@ -166,7 +166,7 @@ func TestRealWeakkeyFiles(t *testing.T) {
 		if err := r.CheckCertificate(mustParseCert(t, weak2048)); err != nil {
 			t.Fatalf("CheckCertificate failed: %v", err)
 		}
-		if r.Vulnerable != result.Vulnerable || r.Signal != signalWeakKeyMatch || r.KeyType != "RSA" || r.KeySize != 2048 {
+		if r.Vulnerable != result.Vulnerable || r.Signal != SignalWeakKeyMatch || r.KeyType != "RSA" || r.KeySize != 2048 {
 			t.Fatalf("unexpected result: %+v", r)
 		}
 	})
@@ -178,7 +178,7 @@ func TestRealWeakkeyFiles(t *testing.T) {
 		if err := r.CheckCertificate(mustParseCert(t, good2048)); err != nil {
 			t.Fatalf("CheckCertificate failed: %v", err)
 		}
-		if r.Vulnerable != result.NotVulnerable || r.Signal != signalNone || r.KeyType != "RSA" || r.KeySize != 2048 {
+		if r.Vulnerable != result.NotVulnerable || r.Signal != SignalNone || r.KeyType != "RSA" || r.KeySize != 2048 {
 			t.Fatalf("unexpected result: %+v", r)
 		}
 	})
@@ -191,7 +191,7 @@ func TestRealWeakkeyFiles(t *testing.T) {
 			t.Fatalf("CheckCertificate failed: %v", err)
 		}
 		// Note: the cert modulus has exact BitLen() == 1782 (byte-aligned Size()*8 is 1784).
-		if r.Vulnerable != result.NotVulnerable || r.Signal != signalUnsupportedKeySize || r.KeyType != "RSA" || r.KeySize != 1782 {
+		if r.Vulnerable != result.NotVulnerable || r.Signal != SignalUnsupportedKeySize || r.KeyType != "RSA" || r.KeySize != 1782 {
 			t.Fatalf("unexpected result: %+v", r)
 		}
 	})
@@ -244,14 +244,14 @@ func TestBinarySearchAndMapFS(t *testing.T) {
 		if err := r.CheckCertificate(cert); err != nil {
 			t.Fatalf("CheckCertificate (MapFS) failed: %v", err)
 		}
-		if r.Vulnerable != result.Vulnerable || r.Signal != signalWeakKeyMatch {
+		if r.Vulnerable != result.Vulnerable || r.Signal != SignalWeakKeyMatch {
 			t.Fatalf("expected weak match, got %+v", r)
 		}
 
 		if err := r.CheckCertificate(goodCert); err != nil {
 			t.Fatalf("CheckCertificate good (MapFS) failed: %v", err)
 		}
-		if r.Vulnerable != result.NotVulnerable || r.Signal != signalNone {
+		if r.Vulnerable != result.NotVulnerable || r.Signal != SignalNone {
 			t.Fatalf("expected not vulnerable, got %+v", r)
 		}
 	}
@@ -297,7 +297,7 @@ func TestLookupUsesReaderAtBinarySearch(t *testing.T) {
 	if err := r.CheckCertificate(cert); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if r.Vulnerable != result.Vulnerable || r.Signal != signalWeakKeyMatch {
+	if r.Vulnerable != result.Vulnerable || r.Signal != SignalWeakKeyMatch {
 		t.Fatalf("expected vulnerable, got %+v", r)
 	}
 
@@ -307,7 +307,7 @@ func TestLookupUsesReaderAtBinarySearch(t *testing.T) {
 	if !errors.Is(err, ErrBlacklistNotFound) {
 		t.Fatalf("expected ErrBlacklistNotFound, got %v", err)
 	}
-	if missing.Vulnerable != result.Error || missing.Signal != signalNone {
+	if missing.Vulnerable != result.Error || missing.Signal != SignalNone {
 		t.Fatalf("expected error/none, got %+v", missing)
 	}
 }
@@ -341,7 +341,7 @@ func TestNonRSAAndNilInputs(t *testing.T) {
 	if err = r.CheckPublicKey(&ecKey.PublicKey); err != nil {
 		t.Fatalf("unexpected error for ECDSA: %v", err)
 	}
-	if r.Vulnerable != result.NotVulnerable || r.Signal != signalNonRSAKey || r.KeyType != "ECDSA" || r.KeySize != 256 {
+	if r.Vulnerable != result.NotVulnerable || r.Signal != SignalNonRSAKey || r.KeyType != "ECDSA" || r.KeySize != 256 {
 		t.Fatalf("unexpected ECDSA result: %+v", r)
 	}
 
@@ -353,7 +353,7 @@ func TestNonRSAAndNilInputs(t *testing.T) {
 	if err = r.CheckPublicKey(edPub); err != nil {
 		t.Fatalf("unexpected error for Ed25519: %v", err)
 	}
-	if r.Vulnerable != result.NotVulnerable || r.Signal != signalNonRSAKey || r.KeyType != "Ed25519" || r.KeySize != 256 {
+	if r.Vulnerable != result.NotVulnerable || r.Signal != SignalNonRSAKey || r.KeyType != "Ed25519" || r.KeySize != 256 {
 		t.Fatalf("unexpected Ed25519 result: %+v", r)
 	}
 }
@@ -365,11 +365,17 @@ func TestCheckWithProfileAndEndpoints(t *testing.T) {
 		t.Parallel()
 
 		r := DebianWeakKey{BlacklistFS: fstest.MapFS{}}
-		if err := r.CheckWithProfile(nil); err == nil || r.Vulnerable != result.Error {
-			t.Fatalf("expected error for nil profile, got err=%v status=%s", err, r.Vulnerable)
+		if err := r.CheckWithProfile(context.Background(), nil); err == nil || r.Status() != result.Error {
+			t.Fatalf("expected error for nil profile, got err=%v status=%s", err, r.Status())
 		}
-		if err := r.CheckWithProfile(&tlsprofile.Profile{}); err == nil || r.Vulnerable != result.Error {
-			t.Fatalf("expected error for empty profile, got err=%v status=%s", err, r.Vulnerable)
+		if err := r.CheckWithProfile(context.Background(), &tlsprofile.Profile{}); err == nil || r.Status() != result.Error {
+			t.Fatalf("expected error for empty profile, got err=%v status=%s", err, r.Status())
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := r.CheckWithProfile(ctx, &tlsprofile.Profile{}); !errors.Is(err, context.Canceled) || r.Status() != result.Error {
+			t.Fatalf("expected context.Canceled, got err=%v status=%s", err, r.Status())
 		}
 
 		cert := mustParseCert(t, weak2048)
@@ -377,10 +383,10 @@ func TestCheckWithProfileAndEndpoints(t *testing.T) {
 		r.BlacklistFS = fstest.MapFS{
 			"blacklist.RSA-2048": &fstest.MapFile{Data: []byte("# header\n" + target + "\n")},
 		}
-		if err := r.CheckWithProfile(&tlsprofile.Profile{LeafCertificate: cert}); err != nil {
+		if err := r.CheckWithProfile(context.Background(), &tlsprofile.Profile{LeafCertificate: cert}); err != nil {
 			t.Fatalf("CheckWithProfile failed: %v", err)
 		}
-		if r.Vulnerable != result.Vulnerable || r.Signal != signalWeakKeyMatch {
+		if r.Vulnerable != result.Vulnerable || r.Signal != SignalWeakKeyMatch {
 			t.Fatalf("unexpected result: %+v", r)
 		}
 	})
@@ -455,7 +461,7 @@ func TestCheckWithProfileAndEndpoints(t *testing.T) {
 		if err = r.CheckContext(context.Background(), "example.com", "443"); err != nil {
 			t.Fatalf("expected SSLv3 fallback to succeed, got %v", err)
 		}
-		if r.Vulnerable != result.NotVulnerable || r.Signal != signalNonRSAKey || r.KeyType != "ECDSA" {
+		if r.Vulnerable != result.NotVulnerable || r.Signal != SignalNonRSAKey || r.KeyType != "ECDSA" {
 			t.Fatalf("unexpected result: %+v", r)
 		}
 	})
@@ -522,14 +528,14 @@ func TestDebianWeakKeyAdditionalCoverage(t *testing.T) {
 		if err = r.CheckPublicKey(ecdhPriv.PublicKey()); err != nil {
 			t.Fatalf("CheckPublicKey ECDH failed: %v", err)
 		}
-		if r.Vulnerable != result.NotVulnerable || r.Signal != signalNonRSAKey || r.KeyType != "ECDH" {
+		if r.Vulnerable != result.NotVulnerable || r.Signal != SignalNonRSAKey || r.KeyType != "ECDH" {
 			t.Fatalf("unexpected ECDH result: %+v", r)
 		}
 
 		if err = r.CheckPublicKey(struct{}{}); err != nil {
 			t.Fatalf("CheckPublicKey unknown failed: %v", err)
 		}
-		if r.Vulnerable != result.NotVulnerable || r.Signal != signalNonRSAKey || r.KeyType == "" {
+		if r.Vulnerable != result.NotVulnerable || r.Signal != SignalNonRSAKey || r.KeyType == "" {
 			t.Fatalf("unexpected unknown key result: %+v", r)
 		}
 	})
@@ -549,7 +555,7 @@ func TestDebianWeakKeyAdditionalCoverage(t *testing.T) {
 		if err := r.CheckContext(context.Background(), "example.com", "443"); err != nil {
 			t.Fatalf("CheckContext failed: %v", err)
 		}
-		if r.Vulnerable != result.NotVulnerable || r.Signal != signalNone {
+		if r.Vulnerable != result.NotVulnerable || r.Signal != SignalNone {
 			t.Fatalf("unexpected result: %+v", r)
 		}
 
@@ -687,5 +693,48 @@ func TestBlacklistFSEnvAndDefault(t *testing.T) {
 	t.Setenv("WEAKKEY_PATH", "")
 	if r.blacklistFS() == nil {
 		t.Fatal("expected non-nil default fs.FS")
+	}
+}
+
+func TestCheckAppliesConfiguredTimeout(t *testing.T) {
+	t.Parallel()
+
+	want := 250 * time.Millisecond
+	var hasDeadline bool
+	var remaining time.Duration
+	w := DebianWeakKey{
+		Timeout: want,
+		ProfileBuilder: func(ctx context.Context, _, _ string) (*tlsprofile.Profile, error) {
+			dl, ok := ctx.Deadline()
+			hasDeadline = ok
+			remaining = time.Until(dl)
+
+			return nil, errors.New("stop")
+		},
+	}
+
+	_ = w.Check("example.com", "443")
+	if !hasDeadline || remaining <= 0 || remaining > want+100*time.Millisecond {
+		t.Fatalf("expected deadline near %v, got has=%v remaining=%v", want, hasDeadline, remaining)
+	}
+
+	builderCalled := false
+	guarded := DebianWeakKey{
+		ProfileBuilder: func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			builderCalled = true
+
+			return nil, errors.New("should not run")
+		},
+	}
+	if err := guarded.CheckContext(context.Background(), "", "443"); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty host error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(context.Background(), "example.com", ""); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty port error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := guarded.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected canceled error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
 	}
 }

@@ -10,8 +10,8 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -57,23 +57,44 @@ var staticRSASuitesLegacy = []uint16{
 	ftls.TLS_RSA_WITH_RC4_128_SHA,
 }
 
+var _ result.ProfileChecker = (*CCSInjection)(nil)
+
 // CCSInjection checks for OpenSSL CCS Injection (CVE-2014-0224).
 type CCSInjection struct {
-	Vulnerable     string                                                               `json:"vulnerable"`
-	ProfileBuilder tlsprofile.BuilderFunc                                               `json:"-"`
-	DialContext    func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
-	StartTLS       func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
+	Vulnerable     string                 `json:"vulnerable"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+	DialContext    result.DialFunc        `json:"-"`
+	StartTLS       result.StartTLSFunc    `json:"-"`
+	Timeout        time.Duration          `json:"-"`
+}
+
+// Status returns the result status string for the check.
+func (ccs *CCSInjection) Status() string {
+	return ccs.Vulnerable
+}
+
+func (ccs *CCSInjection) reset() {
+	ccs.Vulnerable = ""
+}
+
+func (ccs *CCSInjection) checkTimeout() time.Duration {
+	if ccs != nil && ccs.Timeout > 0 {
+		return ccs.Timeout
+	}
+
+	return defaultCheckTimeout
 }
 
 func (ccs *CCSInjection) profileBuilderFunc() tlsprofile.BuilderFunc {
-	if ccs.ProfileBuilder != nil {
+	if ccs != nil && ccs.ProfileBuilder != nil {
 		return ccs.ProfileBuilder
 	}
 
-	if ccs.DialContext != nil || ccs.StartTLS != nil {
+	if ccs != nil && (ccs.DialContext != nil || ccs.StartTLS != nil || ccs.Timeout > 0) {
 		p := &tlsprofile.Profiler{
 			DialContext: ccs.DialContext,
 			StartTLS:    ccs.StartTLS,
+			Timeout:     ccs.Timeout,
 		}
 
 		return p.Build
@@ -84,7 +105,7 @@ func (ccs *CCSInjection) profileBuilderFunc() tlsprofile.BuilderFunc {
 
 // Check tests for CCS Injection vulnerability (CVE-2014-0224).
 func (ccs *CCSInjection) Check(host string, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), ccs.checkTimeout())
 	defer cancel()
 
 	return ccs.CheckContext(ctx, host, port)
@@ -92,6 +113,20 @@ func (ccs *CCSInjection) Check(host string, port string) error {
 
 // CheckContext tests for CCS Injection vulnerability (CVE-2014-0224) using ctx.
 func (ccs *CCSInjection) CheckContext(ctx context.Context, host string, port string) error {
+	ccs.reset()
+
+	if host == "" || port == "" {
+		ccs.Vulnerable = result.Error
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		ccs.Vulnerable = result.Error
+
+		return err
+	}
+
 	profile, err := ccs.profileBuilderFunc()(ctx, host, port)
 	if err != nil {
 		ccs.Vulnerable = result.Error
@@ -104,6 +139,14 @@ func (ccs *CCSInjection) CheckContext(ctx context.Context, host string, port str
 
 // CheckWithProfile evaluates profile and probes pre-TLS-1.3 versions for CCS Injection.
 func (ccs *CCSInjection) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
+	ccs.reset()
+
+	if err := ctx.Err(); err != nil {
+		ccs.Vulnerable = result.Error
+
+		return err
+	}
+
 	if profile == nil || profile.Host == "" || profile.Port == "" {
 		ccs.Vulnerable = result.Error
 

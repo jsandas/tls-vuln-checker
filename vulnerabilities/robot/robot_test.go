@@ -19,9 +19,10 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 func TestCheckPatchedAndOracleResponses(t *testing.T) {
@@ -684,5 +685,100 @@ func TestCheckContextEdgeBranchesAndHelpers(t *testing.T) {
 	}
 	if _, err := rsaEncryptModN(&priv.PublicKey, new(big.Int).Add(priv.N, big.NewInt(5)).Bytes()); err != nil {
 		t.Fatalf("expected m >= N reduction to succeed, got %v", err)
+	}
+}
+
+func TestCheckConsistencyAndProfileBehavior(t *testing.T) {
+	t.Parallel()
+
+	var r ROBOT
+	if err := r.CheckContext(context.Background(), "", "443"); err == nil || r.Status() != result.Error {
+		t.Fatalf("expected empty host error, got err=%v status=%s", err, r.Status())
+	}
+	if err := r.CheckContext(context.Background(), "example.com", ""); err == nil || r.Status() != result.Error {
+		t.Fatalf("expected empty port error, got err=%v status=%s", err, r.Status())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := r.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) || r.Status() != result.Error {
+		t.Fatalf("expected context.Canceled, got err=%v status=%s", err, r.Status())
+	}
+	if err := r.CheckWithProfile(ctx, &tlsprofile.Profile{Host: "example.com", Port: "443"}); !errors.Is(err, context.Canceled) || r.Status() != result.Error {
+		t.Fatalf("expected context.Canceled from CheckWithProfile, got err=%v status=%s", err, r.Status())
+	}
+	if err := r.CheckWithProfile(context.Background(), nil); err == nil || r.Status() != result.Error {
+		t.Fatalf("expected error for nil profile, got err=%v status=%s", err, r.Status())
+	}
+	if err := r.CheckWithProfile(context.Background(), &tlsprofile.Profile{Port: "443"}); err == nil || r.Status() != result.Error {
+		t.Fatalf("expected error for empty host profile, got err=%v status=%s", err, r.Status())
+	}
+	if err := r.CheckWithProfile(context.Background(), &tlsprofile.Profile{Host: "example.com"}); err == nil || r.Status() != result.Error {
+		t.Fatalf("expected error for empty port profile, got err=%v status=%s", err, r.Status())
+	}
+
+	// TLS 1.3-only profile short-circuits.
+	probeCalled := false
+	rProbe := ROBOT{
+		probeVector: func(context.Context, string, string, probeVector) (string, error) {
+			probeCalled = true
+
+			return "alert:2:20", nil
+		},
+	}
+	if err := rProbe.CheckWithProfile(context.Background(), &tlsprofile.Profile{
+		Host:              "example.com",
+		Port:              "443",
+		SupportedVersions: []uint16{ftls.VersionTLS13},
+	}); err != nil || rProbe.Status() != result.NotVulnerable || probeCalled {
+		t.Fatalf("expected TLS 1.3 short-circuit, got err=%v status=%s called=%v", err, rProbe.Status(), probeCalled)
+	}
+
+	// Non-RSA leaf certificate short-circuits.
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ecdsa key: %v", err)
+	}
+	ecCert := &x509.Certificate{PublicKey: &ecPriv.PublicKey}
+	if err := rProbe.CheckWithProfile(context.Background(), &tlsprofile.Profile{
+		Host:              "example.com",
+		Port:              "443",
+		SupportedVersions: []uint16{ftls.VersionTLS12},
+		LeafCertificate:   ecCert,
+	}); err != nil || rProbe.Status() != result.NotVulnerable || probeCalled {
+		t.Fatalf("expected non-RSA short-circuit, got err=%v status=%s called=%v", err, rProbe.Status(), probeCalled)
+	}
+
+	// RSA leaf cert with NO static RSA suites listed in profile must NOT short-circuit.
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	rsaCert := &x509.Certificate{PublicKey: &rsaPriv.PublicKey}
+	rBuilder := ROBOT{
+		Timeout: 250 * time.Millisecond,
+		ProfileBuilder: func(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
+			if _, ok := ctx.Deadline(); !ok {
+				return nil, errors.New("expected deadline from Check")
+			}
+
+			return &tlsprofile.Profile{
+				Host:              host,
+				Port:              port,
+				SupportedVersions: []uint16{ftls.VersionTLS12},
+				SupportedCipherSuites: map[uint16][]uint16{
+					ftls.VersionTLS12: {ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+				},
+				LeafCertificate: rsaCert,
+			}, nil
+		},
+		probeVector: func(context.Context, string, string, probeVector) (string, error) {
+			probeCalled = true
+
+			return "alert:2:20", nil
+		},
+	}
+	if err := rBuilder.Check("example.com", "443"); err != nil || !probeCalled || rBuilder.Status() != result.NotVulnerable {
+		t.Fatalf("expected probe to run without static RSA suite short-circuit, got err=%v called=%v status=%s", err, probeCalled, rBuilder.Status())
 	}
 }

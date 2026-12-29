@@ -122,61 +122,89 @@ go get github.com/jsandas/tls-vuln-checker/v2
 
 ## Usage
 
-Each vulnerability check is exposed as a small Go type with a `Check` method. All 18 checks use a uniform `Vulnerable` result contract (`yes`, `no`, or `error`).
+All 18 vulnerability checks implement a uniform API contract defined in `github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result`:
 
-Current APIs:
+- **Status constants:** `result.Vulnerable` (`"yes"`), `result.NotVulnerable` (`"no"`), and `result.Error` (`"error"`).
+- **Transport function aliases:** `result.DialFunc` and `result.StartTLSFunc`.
+- **Interfaces:** `result.Checker` (`Check`, `CheckContext`, `Status`) and `result.ProfileChecker` (embeds `Checker` plus `CheckWithProfile(ctx, profile)`).
 
-- `ccs.CCSInjection.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` across SSL 3.0–TLS 1.2 (also provides `CheckContext` and `CheckWithProfile`).
-- `heartbleed.Heartbleed.Check(host, port)` sets `Vulnerable` (`yes`, `no`, or `error`) and `ExtensionEnabled` across TLS 1.0–1.2 (also provides `CheckContext`, `CheckWithProfile`, and `CheckVersionContext`).
-- `debianweakkey.DebianWeakKey.CheckPublicKey(pub)` and `CheckCertificate(cert)` perform offline weak-key checks without network access, setting `Vulnerable` (`yes`, `no`, or `error`), `Signal`, `KeyType`, and `KeySize`. Also provides `CheckWithProfile(profile)` (reusing the profile's captured leaf certificate) and lightweight 1-RTT `Check(host, port)` / `CheckContext(ctx, host, port)` (with raw SSLv3 fallback). Supports injectable `BlacklistFS` (`fs.FS`), `BlacklistDir`, or `WEAKKEY_PATH`.
-- `rc4.RC4.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on RC4 TLS/SSLv2 suite support (also provides `CheckContext` and `CheckWithProfile`).
-- `beast.BEAST.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` for the SSL 3.0 / TLS 1.0 + CBC risk condition (also provides `CheckContext` and `CheckWithProfile`).
-- `drown.DROWN.Check(host, port)` sets `Vulnerable` and `Signal` (`sslv2_supported`, `export_cipher_risk`, `none`) based on SSLv2 exposure (also provides `CheckContext` and `CheckWithProfile`).
-- `poodlessl.POODLESSL.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on SSLv3 + CBC support (also provides `CheckContext` and `CheckWithProfile`).
-- `crime.CRIME.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on TLS compression negotiation (also provides `CheckContext` and `CheckWithProfile`).
-- `freak.FREAK.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on export RSA suite support (also provides `CheckContext` and `CheckWithProfile`).
-- `logjam.LOGJAM.Check(host, port)` sets `Vulnerable`, `Signal`, and `DHGroupBits` based on export DHE and weak DH group sizes (also provides `CheckContext` and `CheckWithProfile`).
-- `poodletls.POODLETLS.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active POODLE-TLS (CVE-2014-8730) probe (also provides `CheckContext` and `CheckWithProfile`).
-- `zombiepoodle.ZombiePOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active Zombie POODLE CBC oracle probe (also provides `CheckContext` and `CheckWithProfile`).
-- `goldendoodle.GOLDENDOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active GOLDENDOODLE CBC oracle probe (also provides `CheckContext` and `CheckWithProfile`).
-- `sleepingpoodle.SleepingPOODLE.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using an active Sleeping POODLE `Finished`-record oracle probe (also provides `CheckContext` and `CheckWithProfile`).
-- `ticketbleed.Ticketbleed.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` using the two-handshake Ticketbleed resumption probe (also provides `CheckContext`).
-- `clientreneg.ClientInitiatedRenegotiation.Check(host, port)` sets `Vulnerable`, `SecureRenegotiation`, and `RenegotiationMode` using an encrypted renegotiation probe (also provides `CheckContext`).
-- `robot.ROBOT.Check(host, port)` sets `Vulnerable` to `yes`, `no`, or `error` based on confirmed RSA PKCS#1 v1.5 Bleichenbacher oracle differences (also provides `CheckContext`).
-- `opossum.Opossum.Check(host, port)` sets `Vulnerable`, `Protocol`, and `Signal` based on HTTP TLS-upgrade and STARTTLS desync probing (also provides `CheckContext`).
+Every check struct provides:
+
+- `Check(host, port string) error` (applies `Timeout`, or the check's default timeout: `15s` for most checks, `20s` for `robot`, `10s` for `opossum`)
+- `CheckContext(ctx context.Context, host, port string) error` (validates non-empty `host`/`port`, respects `ctx.Err()`)
+- `CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error` (rejects `nil` profiles and invalid/empty `Host`/`Port` for active checks, respects `ctx.Err()`)
+- `Status() string` (returns `Vulnerable`)
+- `ProfileBuilder tlsprofile.BuilderFunc`, `DialContext result.DialFunc`, `StartTLS result.StartTLSFunc` (omitted only on `opossum`), and `Timeout time.Duration` (all tagged `` `json:"-"` ``)
+
+> **Note on `opossum`:** `opossum.CheckWithProfile` requires a TLS-capable `*tlsprofile.Profile`. For plaintext HTTP endpoints (such as port 80), call `opossum.CheckContext` directly with `ProfileBuilder` left unset (`nil`), since setting `ProfileBuilder` causes `CheckContext` to attempt TLS profiling first.
+
+Check-specific extras and exported constants:
+
+- `ccs.CCSInjection`: probes SSL 3.0–TLS 1.2 for CVE-2014-0224.
+- `heartbleed.Heartbleed`: sets `ExtensionEnabled` (JSON tag `extensionEnabled`) across TLS 1.0–1.2; also provides `CheckVersionContext`.
+- `debianweakkey.DebianWeakKey`: offline `CheckPublicKey(pub)` and `CheckCertificate(cert)`, plus `BlacklistFS`, `BlacklistDir`, `ErrBlacklistNotFound`, `KeyType`, `KeySize`, and `Signal` (`SignalNone`, `SignalWeakKeyMatch`, `SignalUnsupportedKeySize`, `SignalNonRSAKey`). `CheckContext` only calls `ProfileBuilder` when configured.
+- `rc4.RC4`: checks RC4 TLS and SSLv2 suite support.
+- `beast.BEAST`: checks SSL 3.0 / TLS 1.0 + CBC risk condition.
+- `drown.DROWN`: checks SSLv2 exposure; sets `Signal` (JSON tag `signal,omitempty`) using `SignalNone`, `SignalSSLv2Supported`, or `SignalExportCipherRisk`.
+- `poodlessl.POODLESSL`: checks SSLv3 + CBC support.
+- `crime.CRIME`: checks TLS compression negotiation.
+- `freak.FREAK`: checks export RSA suite support.
+- `logjam.LOGJAM`: checks export DHE and weak DH group sizes; sets `DHGroupBits` and `Signal` (`SignalNone`, `SignalDHEExport`, `SignalWeakDH512`, `SignalWeakDH768`, `SignalWeakDH1024`).
+- `poodletls.POODLETLS`, `zombiepoodle.ZombiePOODLE`, `goldendoodle.GOLDENDOODLE`, `sleepingpoodle.SleepingPOODLE`: active CBC padding-oracle probes with optional `OracleProbe` injection. `Check` applies a single overall timeout.
+- `ticketbleed.Ticketbleed`: two-handshake resumption probe (only calls `ProfileBuilder` when configured).
+- `clientreneg.ClientInitiatedRenegotiation`: encrypted renegotiation probe setting `SecureRenegotiation` and `RenegotiationMode` (`ModeNone`, `ModeSecureClientInitiated`, `ModeInsecureClientInitiated`). Only calls `ProfileBuilder` when configured.
+- `robot.ROBOT`: RSA PKCS#1 v1.5 Bleichenbacher oracle probe (only calls `ProfileBuilder` when configured).
+- `opossum.Opossum`: HTTP TLS-upgrade and raw STARTTLS desync probe (omits `StartTLS`), setting `Protocol` (`ProtocolHTTP`, `ProtocolSMTP`, `ProtocolIMAP`, `ProtocolPOP3`, `ProtocolFTP`, `ProtocolImplicitTLS`) and `Signal` (`SignalNone`, `SignalImplicitTLSOnly`, `SignalHTTPTLSUpgrade`, `SignalSTARTTLSCommandInjection`). Only calls `ProfileBuilder` when configured.
 
 ```go
 package main
 
 import (
+    "context"
     "fmt"
+    "time"
 
+    "github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/beast"
     "github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/ccs"
     "github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/debianweakkey"
     "github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/heartbleed"
+    "github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/rc4"
+    "github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
+    "github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 func main() {
-    ccsCheck := &ccs.CCSInjection{}
-    if err := ccsCheck.Check("example.com", "443"); err != nil {
-        fmt.Println("CCS check failed:", err)
-    } else {
-        fmt.Printf("CCS vulnerable? %s\n", ccsCheck.Vulnerable)
+    ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+    defer cancel()
+
+    profile, err := tlsprofile.Build(ctx, "example.com", "443")
+    if err != nil {
+        fmt.Println("Profile build failed:", err)
+        return
     }
 
-    hbCheck := &heartbleed.Heartbleed{}
-    if err := hbCheck.Check("example.com", "443"); err != nil {
-        fmt.Println("Heartbleed check failed:", err)
-    } else {
-        fmt.Printf("Heartbleed vulnerable? %s\n", hbCheck.Vulnerable)
-        fmt.Printf("Heartbeat extension enabled? %v\n", hbCheck.ExtensionEnabled)
+    checks := []struct {
+        name    string
+        checker result.ProfileChecker
+    }{
+        {"beast", &beast.BEAST{}},
+        {"ccs", &ccs.CCSInjection{}},
+        {"debianweakkey", &debianweakkey.DebianWeakKey{}},
+        {"heartbleed", &heartbleed.Heartbleed{}},
+        {"rc4", &rc4.RC4{}},
     }
 
-    weakKeyCheck := &debianweakkey.DebianWeakKey{}
-    if err := weakKeyCheck.Check("example.com", "443"); err != nil {
-        fmt.Println("Weak key check failed:", err)
-    } else {
-        fmt.Printf("Weak key vulnerable? %s (%s)\n", weakKeyCheck.Vulnerable, weakKeyCheck.Signal)
+    for _, c := range checks {
+        if err := c.checker.CheckWithProfile(ctx, profile); err != nil {
+            fmt.Printf("%s: %s (%v)\n", c.name, c.checker.Status(), err)
+            continue
+        }
+        switch c.checker.Status() {
+        case result.Vulnerable:
+            fmt.Printf("%s: vulnerable\n", c.name)
+        case result.NotVulnerable:
+            fmt.Printf("%s: not vulnerable\n", c.name)
+        }
     }
 }
 ```

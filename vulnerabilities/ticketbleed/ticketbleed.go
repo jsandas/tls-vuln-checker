@@ -14,19 +14,41 @@ import (
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 const defaultCheckTimeout = 15 * time.Second
 
+var _ result.ProfileChecker = (*Ticketbleed)(nil)
+
 // Ticketbleed checks for CVE-2016-9244 (F5 BIG-IP Session Ticket memory leak).
 type Ticketbleed struct {
-	Vulnerable  string                                                               `json:"vulnerable"`
-	DialContext func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
-	StartTLS    func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
+	Vulnerable     string                 `json:"vulnerable"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+	DialContext    result.DialFunc        `json:"-"`
+	StartTLS       result.StartTLSFunc    `json:"-"`
+	Timeout        time.Duration          `json:"-"`
 
 	probe func(ctx context.Context, host, port string) (bool, error)
+}
+
+// Status returns the result status string for the check.
+func (t *Ticketbleed) Status() string {
+	return t.Vulnerable
+}
+
+func (t *Ticketbleed) reset() {
+	t.Vulnerable = ""
+}
+
+func (t *Ticketbleed) checkTimeout() time.Duration {
+	if t != nil && t.Timeout > 0 {
+		return t.Timeout
+	}
+
+	return defaultCheckTimeout
 }
 
 func (t *Ticketbleed) dialFunc() func(context.Context, string, string) (net.Conn, error) {
@@ -55,7 +77,7 @@ func (t *Ticketbleed) probeFn() func(context.Context, string, string) (bool, err
 
 // Check runs the two-handshake Ticketbleed (CVE-2016-9244) resumption probe.
 func (t *Ticketbleed) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), t.checkTimeout())
 	defer cancel()
 
 	return t.CheckContext(ctx, host, port)
@@ -63,6 +85,62 @@ func (t *Ticketbleed) Check(host, port string) error {
 
 // CheckContext runs the Ticketbleed probe using ctx for cancellation and deadlines.
 func (t *Ticketbleed) CheckContext(ctx context.Context, host, port string) error {
+	t.reset()
+
+	if host == "" || port == "" {
+		t.Vulnerable = result.Error
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		t.Vulnerable = result.Error
+
+		return err
+	}
+
+	if t.ProfileBuilder != nil {
+		profile, err := t.ProfileBuilder(ctx, host, port)
+		if err != nil {
+			t.Vulnerable = result.Error
+
+			return err
+		}
+
+		return t.CheckWithProfile(ctx, profile)
+	}
+
+	return t.runProbe(ctx, host, port)
+}
+
+// CheckWithProfile evaluates profile and runs the Ticketbleed probe when TLS 1.0-1.2 is supported.
+func (t *Ticketbleed) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
+	t.reset()
+
+	if err := ctx.Err(); err != nil {
+		t.Vulnerable = result.Error
+
+		return err
+	}
+
+	if profile == nil || profile.Host == "" || profile.Port == "" {
+		t.Vulnerable = result.Error
+
+		return errors.New("valid TLS profile with host and port is required")
+	}
+
+	if !profile.SupportsVersion(ftls.VersionTLS10) &&
+		!profile.SupportsVersion(ftls.VersionTLS11) &&
+		!profile.SupportsVersion(ftls.VersionTLS12) {
+		t.Vulnerable = result.NotVulnerable
+
+		return nil
+	}
+
+	return t.runProbe(ctx, profile.Host, profile.Port)
+}
+
+func (t *Ticketbleed) runProbe(ctx context.Context, host, port string) error {
 	isVuln, err := t.probeFn()(ctx, host, port)
 	if err != nil {
 		t.Vulnerable = result.Error
