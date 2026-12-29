@@ -12,14 +12,18 @@ import (
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 const (
-	modeNone                    = "none"
-	modeSecureClientInitiated   = "secure_client_initiated"
-	modeInsecureClientInitiated = "insecure_client_initiated"
+	// ModeNone indicates client-initiated renegotiation was not accepted.
+	ModeNone = "none"
+	// ModeSecureClientInitiated indicates RFC 5746 secure client-initiated renegotiation was accepted.
+	ModeSecureClientInitiated = "secure_client_initiated"
+	// ModeInsecureClientInitiated indicates insecure client-initiated renegotiation was accepted.
+	ModeInsecureClientInitiated = "insecure_client_initiated"
 
 	defaultCheckTimeout = 15 * time.Second
 )
@@ -30,16 +34,39 @@ type probeOutcome struct {
 	renegotiationMode string
 }
 
+var _ result.ProfileChecker = (*ClientInitiatedRenegotiation)(nil)
+
 // ClientInitiatedRenegotiation checks whether a TLS 1.0-1.2 server accepts
 // client-initiated renegotiation inside an established encrypted session (CVE-2011-1473).
 type ClientInitiatedRenegotiation struct {
-	Vulnerable          string                                                               `json:"vulnerable"`
-	SecureRenegotiation bool                                                                 `json:"secureRenegotiation"`
-	RenegotiationMode   string                                                               `json:"renegotiationMode,omitempty"`
-	DialContext         func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
-	StartTLS            func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
+	Vulnerable          string                 `json:"vulnerable"`
+	SecureRenegotiation bool                   `json:"secureRenegotiation"`
+	RenegotiationMode   string                 `json:"renegotiationMode,omitempty"`
+	ProfileBuilder      tlsprofile.BuilderFunc `json:"-"`
+	DialContext         result.DialFunc        `json:"-"`
+	StartTLS            result.StartTLSFunc    `json:"-"`
+	Timeout             time.Duration          `json:"-"`
 
 	probe func(ctx context.Context, host, port string) (probeOutcome, error)
+}
+
+// Status returns the result status string for the check.
+func (c *ClientInitiatedRenegotiation) Status() string {
+	return c.Vulnerable
+}
+
+func (c *ClientInitiatedRenegotiation) reset() {
+	c.Vulnerable = ""
+	c.SecureRenegotiation = false
+	c.RenegotiationMode = ""
+}
+
+func (c *ClientInitiatedRenegotiation) checkTimeout() time.Duration {
+	if c != nil && c.Timeout > 0 {
+		return c.Timeout
+	}
+
+	return defaultCheckTimeout
 }
 
 func (c *ClientInitiatedRenegotiation) dialFunc() func(context.Context, string, string) (net.Conn, error) {
@@ -68,7 +95,7 @@ func (c *ClientInitiatedRenegotiation) probeFn() func(context.Context, string, s
 
 // Check completes an initial TLS handshake and attempts an encrypted renegotiation.
 func (c *ClientInitiatedRenegotiation) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), c.checkTimeout())
 	defer cancel()
 
 	return c.CheckContext(ctx, host, port)
@@ -76,11 +103,74 @@ func (c *ClientInitiatedRenegotiation) Check(host, port string) error {
 
 // CheckContext executes the client-initiated renegotiation check using ctx.
 func (c *ClientInitiatedRenegotiation) CheckContext(ctx context.Context, host, port string) error {
+	c.reset()
+
+	if host == "" || port == "" {
+		c.Vulnerable = result.Error
+		c.RenegotiationMode = ModeNone
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		c.Vulnerable = result.Error
+		c.RenegotiationMode = ModeNone
+
+		return err
+	}
+
+	if c.ProfileBuilder != nil {
+		profile, err := c.ProfileBuilder(ctx, host, port)
+		if err != nil {
+			c.Vulnerable = result.Error
+			c.RenegotiationMode = ModeNone
+
+			return err
+		}
+
+		return c.CheckWithProfile(ctx, profile)
+	}
+
+	return c.runProbe(ctx, host, port)
+}
+
+// CheckWithProfile evaluates profile and probes client-initiated renegotiation when TLS 1.0-1.2 is supported.
+func (c *ClientInitiatedRenegotiation) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
+	c.reset()
+
+	if err := ctx.Err(); err != nil {
+		c.Vulnerable = result.Error
+		c.RenegotiationMode = ModeNone
+
+		return err
+	}
+
+	if profile == nil || profile.Host == "" || profile.Port == "" {
+		c.Vulnerable = result.Error
+		c.RenegotiationMode = ModeNone
+
+		return errors.New("valid TLS profile with host and port is required")
+	}
+
+	if !profile.SupportsVersion(ftls.VersionTLS10) &&
+		!profile.SupportsVersion(ftls.VersionTLS11) &&
+		!profile.SupportsVersion(ftls.VersionTLS12) {
+		c.Vulnerable = result.NotVulnerable
+		c.SecureRenegotiation = false
+		c.RenegotiationMode = ModeNone
+
+		return nil
+	}
+
+	return c.runProbe(ctx, profile.Host, profile.Port)
+}
+
+func (c *ClientInitiatedRenegotiation) runProbe(ctx context.Context, host, port string) error {
 	outcome, err := c.probeFn()(ctx, host, port)
 	if err != nil {
 		c.Vulnerable = result.Error
 		c.SecureRenegotiation = false
-		c.RenegotiationMode = modeNone
+		c.RenegotiationMode = ModeNone
 
 		return err
 	}
@@ -100,13 +190,13 @@ func (c *ClientInitiatedRenegotiation) probeRenegotiation(ctx context.Context, h
 	target := net.JoinHostPort(host, port)
 	conn, err := c.dialFunc()(ctx, "tcp", target)
 	if err != nil {
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	if err = c.startTLSFunc()(ctx, conn, port); err != nil {
 		_ = conn.Close()
 
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	var keyLog tlsutil.LockedBuffer
@@ -128,72 +218,72 @@ func (c *ClientInitiatedRenegotiation) probeRenegotiation(ctx context.Context, h
 	if err = tlsConn.HandshakeContext(ctx); err != nil {
 		var tlsAlert tls.AlertError
 		if errors.As(err, &tlsAlert) || tlsutil.IsTLSAlert(err) {
-			return probeOutcome{renegotiationMode: modeNone}, nil
+			return probeOutcome{renegotiationMode: ModeNone}, nil
 		}
 
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	if !tap.gotServerHello || len(tap.clientFinishedBody) == 0 {
-		return probeOutcome{renegotiationMode: modeNone}, errors.New("incomplete handshake capture for renegotiation probe")
+		return probeOutcome{renegotiationMode: ModeNone}, errors.New("incomplete handshake capture for renegotiation probe")
 	}
 
 	clientRandom, masterSecret, err := tlsutil.ParseKeyLogMasterSecret(keyLog.Bytes())
 	if err != nil {
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	state := tlsConn.ConnectionState()
 	session, err := newRecordSession(state.Version, state.CipherSuite, masterSecret, clientRandom, tap.serverRandom)
 	if err != nil {
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	clientVerifyData, err := extractClientVerifyData(session, tap.clientFinishedBody)
 	if err != nil {
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	session.syncState(tap.clientSeq, tap.serverSeq, tap.clientLastCipherTail, tap.serverLastCipherTail)
 
 	renegHello, err := buildRenegotiationClientHello(host, state.Version, state.CipherSuite, tap.serverSecureRenegotiation, clientVerifyData)
 	if err != nil {
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	encryptedRecord, err := session.encryptRecord(tlsRecordTypeHandshake, renegHello)
 	if err != nil {
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	if err = tlsutil.ApplyContextDeadline(ctx, conn); err != nil {
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	if _, err = conn.Write(encryptedRecord); err != nil {
 		if tlsutil.IsConnectionClosed(err) {
-			return probeOutcome{secureReneg: tap.serverSecureRenegotiation, renegotiationMode: modeNone}, nil
+			return probeOutcome{secureReneg: tap.serverSecureRenegotiation, renegotiationMode: ModeNone}, nil
 		}
 
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	accepted, err := readRenegotiationReply(conn, session)
 	if err != nil {
-		return probeOutcome{renegotiationMode: modeNone}, err
+		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
 
 	outcome := probeOutcome{
 		accepted:          accepted,
 		secureReneg:       tap.serverSecureRenegotiation,
-		renegotiationMode: modeNone,
+		renegotiationMode: ModeNone,
 	}
 
 	if accepted {
 		if tap.serverSecureRenegotiation {
-			outcome.renegotiationMode = modeSecureClientInitiated
+			outcome.renegotiationMode = ModeSecureClientInitiated
 		} else {
-			outcome.renegotiationMode = modeInsecureClientInitiated
+			outcome.renegotiationMode = ModeInsecureClientInitiated
 		}
 	}
 

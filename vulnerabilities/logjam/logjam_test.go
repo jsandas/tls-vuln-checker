@@ -3,11 +3,13 @@ package logjam
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -33,8 +35,8 @@ func TestCheckVulnerableWhenExportDHESupported(t *testing.T) {
 		t.Fatalf("expected vulnerable=%s, got %s", result.Vulnerable, check.Vulnerable)
 	}
 
-	if check.Signal != signalDHEExport {
-		t.Fatalf("expected signal=%s, got %s", signalDHEExport, check.Signal)
+	if check.Signal != SignalDHEExport {
+		t.Fatalf("expected signal=%s, got %s", SignalDHEExport, check.Signal)
 	}
 }
 
@@ -47,10 +49,10 @@ func TestCheckWeakDHGroupSizes(t *testing.T) {
 		wantVuln   string
 		wantSignal string
 	}{
-		{name: "512-bit", bits: 512, wantVuln: result.Vulnerable, wantSignal: signalWeakDH512},
-		{name: "768-bit", bits: 768, wantVuln: result.Vulnerable, wantSignal: signalWeakDH768},
-		{name: "1024-bit", bits: 1024, wantVuln: result.Vulnerable, wantSignal: signalWeakDH1024},
-		{name: "2048-bit", bits: 2048, wantVuln: result.NotVulnerable, wantSignal: signalNone},
+		{name: "512-bit", bits: 512, wantVuln: result.Vulnerable, wantSignal: SignalWeakDH512},
+		{name: "768-bit", bits: 768, wantVuln: result.Vulnerable, wantSignal: SignalWeakDH768},
+		{name: "1024-bit", bits: 1024, wantVuln: result.Vulnerable, wantSignal: SignalWeakDH1024},
+		{name: "2048-bit", bits: 2048, wantVuln: result.NotVulnerable, wantSignal: SignalNone},
 	}
 
 	for _, tc := range cases {
@@ -58,7 +60,7 @@ func TestCheckWeakDHGroupSizes(t *testing.T) {
 			t.Parallel()
 
 			var check LOGJAM
-			err := check.CheckWithProfile(&tlsprofile.Profile{
+			err := check.CheckWithProfile(context.Background(), &tlsprofile.Profile{
 				SupportedVersions: []uint16{ftls.VersionTLS12},
 				DHGroupBits:       map[uint16]int{ftls.VersionTLS12: tc.bits},
 			})
@@ -103,8 +105,8 @@ func TestCheckNotVulnerableWhenNoExportDHE(t *testing.T) {
 		t.Fatalf("expected vulnerable=%s, got %s", result.NotVulnerable, check.Vulnerable)
 	}
 
-	if check.Signal != signalNone {
-		t.Fatalf("expected signal=%s, got %s", signalNone, check.Signal)
+	if check.Signal != SignalNone {
+		t.Fatalf("expected signal=%s, got %s", SignalNone, check.Signal)
 	}
 }
 
@@ -132,7 +134,7 @@ func TestCheckAllExportDHESuites(t *testing.T) {
 
 	for _, suite := range exportDHESuites {
 		var check LOGJAM
-		err := check.CheckWithProfile(&tlsprofile.Profile{
+		err := check.CheckWithProfile(context.Background(), &tlsprofile.Profile{
 			SupportedCipherSuites: map[uint16][]uint16{
 				ftls.VersionTLS10: {suite},
 			},
@@ -157,5 +159,45 @@ func TestCheckContextValidatesInput(t *testing.T) {
 
 	if check.Vulnerable != result.Error {
 		t.Fatalf("expected vulnerable=%s, got %s", result.Error, check.Vulnerable)
+	}
+}
+
+func TestCheckWithProfileEdgeCasesAndResetAndTransport(t *testing.T) {
+	t.Parallel()
+
+	var check LOGJAM
+	// Seed metadata then verify nil/canceled/reuse resets it.
+	if err := check.CheckWithProfile(context.Background(), &tlsprofile.Profile{
+		SupportedVersions: []uint16{ftls.VersionTLS12},
+		DHGroupBits:       map[uint16]int{ftls.VersionTLS12: 768},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if check.DHGroupBits != 768 || check.Signal != SignalWeakDH768 || check.Status() != result.Vulnerable {
+		t.Fatalf("unexpected seeded state: %+v", check)
+	}
+
+	if err := check.CheckWithProfile(context.Background(), nil); err == nil || check.Status() != result.Error || check.Signal != SignalNone || check.DHGroupBits != 0 {
+		t.Fatalf("expected reset error for nil profile, got err=%v state=%+v", err, check)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := check.CheckWithProfile(ctx, &tlsprofile.Profile{DHGroupBits: map[uint16]int{ftls.VersionTLS12: 512}}); !errors.Is(err, context.Canceled) || check.Status() != result.Error || check.Signal != SignalNone || check.DHGroupBits != 0 {
+		t.Fatalf("expected context.Canceled reset, got err=%v state=%+v", err, check)
+	}
+
+	dialErr := errors.New("custom dial error")
+	called := false
+	transport := LOGJAM{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			called = true
+
+			return nil, dialErr
+		},
+		Timeout: 2 * time.Second,
+	}
+	if err := transport.Check("example.com", "443"); !called || !errors.Is(err, dialErr) || transport.Status() != result.Error {
+		t.Fatalf("expected custom dial error, got called=%v err=%v status=%s", called, err, transport.Status())
 	}
 }

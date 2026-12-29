@@ -11,9 +11,9 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -706,4 +706,40 @@ func TestCCSAdditionalCoverage(t *testing.T) {
 			t.Fatalf("expected vulnerable on CCS2 warning alert, got (%s, %v)", got, err)
 		}
 	})
+}
+
+func TestCheckWithProfileCanceledAndTimeoutWiring(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var ccs CCSInjection
+	if err := ccs.CheckWithProfile(ctx, profileForVersion("example.com", "443", ftls.VersionTLS12, nil)); !errors.Is(err, context.Canceled) || ccs.Status() != result.Error {
+		t.Fatalf("expected context.Canceled, got err=%v status=%s", err, ccs.Status())
+	}
+
+	want := 250 * time.Millisecond
+	var hasDeadline bool
+	var remaining time.Duration
+	withTimeout := CCSInjection{
+		Timeout: want,
+		ProfileBuilder: func(ctx context.Context, _, _ string) (*tlsprofile.Profile, error) {
+			dl, ok := ctx.Deadline()
+			hasDeadline = ok
+			remaining = time.Until(dl)
+
+			return nil, errors.New("stop")
+		},
+	}
+	_ = withTimeout.Check("example.com", "443")
+	if !hasDeadline || remaining <= 0 || remaining > want+100*time.Millisecond {
+		t.Fatalf("expected deadline near %v, got has=%v remaining=%v", want, hasDeadline, remaining)
+	}
+
+	// Timeout > 0 alone triggers fallback Profiler creation without panic.
+	fallback := CCSInjection{Timeout: 50 * time.Millisecond}
+	if fallback.profileBuilderFunc() == nil {
+		t.Fatal("expected non-nil fallback profile builder")
+	}
 }

@@ -3,11 +3,13 @@ package freak
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -73,5 +75,34 @@ func TestCheckPropagatesProfilerError(t *testing.T) {
 
 	if check.Vulnerable != result.Error {
 		t.Fatalf("expected vulnerable=%s, got %s", result.Error, check.Vulnerable)
+	}
+}
+
+func TestCheckWithProfileNilAndCanceledAndTransport(t *testing.T) {
+	t.Parallel()
+
+	var check FREAK
+	if err := check.CheckWithProfile(context.Background(), nil); err == nil || check.Status() != result.Error {
+		t.Fatalf("expected error for nil profile, got err=%v status=%s", err, check.Status())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := check.CheckWithProfile(ctx, &tlsprofile.Profile{}); !errors.Is(err, context.Canceled) || check.Status() != result.Error {
+		t.Fatalf("expected context.Canceled, got err=%v status=%s", err, check.Status())
+	}
+
+	dialErr := errors.New("custom dial error")
+	called := false
+	transport := FREAK{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			called = true
+
+			return nil, dialErr
+		},
+		Timeout: 2 * time.Second,
+	}
+	if err := transport.Check("example.com", "443"); !called || !errors.Is(err, dialErr) || transport.Status() != result.Error {
+		t.Fatalf("expected custom dial error, got called=%v err=%v status=%s", called, err, transport.Status())
 	}
 }

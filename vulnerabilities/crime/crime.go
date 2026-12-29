@@ -8,16 +8,38 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 const defaultCheckTimeout = 15 * time.Second
 
+var _ result.ProfileChecker = (*CRIME)(nil)
+
 // CRIME checks for TLS-level compression support (CVE-2012-4929).
 type CRIME struct {
 	Vulnerable     string                 `json:"vulnerable"`
 	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+	DialContext    result.DialFunc        `json:"-"`
+	StartTLS       result.StartTLSFunc    `json:"-"`
+	Timeout        time.Duration          `json:"-"`
+}
+
+// Status returns the result status string for the check.
+func (c *CRIME) Status() string {
+	return c.Vulnerable
+}
+
+func (c *CRIME) reset() {
+	c.Vulnerable = ""
+}
+
+func (c *CRIME) checkTimeout() time.Duration {
+	if c != nil && c.Timeout > 0 {
+		return c.Timeout
+	}
+
+	return defaultCheckTimeout
 }
 
 func (c *CRIME) profileBuilder() tlsprofile.BuilderFunc {
@@ -25,12 +47,22 @@ func (c *CRIME) profileBuilder() tlsprofile.BuilderFunc {
 		return c.ProfileBuilder
 	}
 
+	if c != nil && (c.DialContext != nil || c.StartTLS != nil || c.Timeout > 0) {
+		p := &tlsprofile.Profiler{
+			DialContext: c.DialContext,
+			StartTLS:    c.StartTLS,
+			Timeout:     c.Timeout,
+		}
+
+		return p.Build
+	}
+
 	return tlsprofile.Build
 }
 
 // Check reports vulnerable when TLS compression is negotiated during probing.
 func (c *CRIME) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), c.checkTimeout())
 	defer cancel()
 
 	return c.CheckContext(ctx, host, port)
@@ -38,6 +70,8 @@ func (c *CRIME) Check(host, port string) error {
 
 // CheckContext reports vulnerable for TLS compression support using ctx.
 func (c *CRIME) CheckContext(ctx context.Context, host, port string) error {
+	c.reset()
+
 	profile, err := c.profileBuilder()(ctx, host, port)
 	if err != nil {
 		c.Vulnerable = result.Error
@@ -45,11 +79,19 @@ func (c *CRIME) CheckContext(ctx context.Context, host, port string) error {
 		return err
 	}
 
-	return c.CheckWithProfile(profile)
+	return c.CheckWithProfile(ctx, profile)
 }
 
 // CheckWithProfile evaluates an already-collected TLS profile for CRIME exposure.
-func (c *CRIME) CheckWithProfile(profile *tlsprofile.Profile) error {
+func (c *CRIME) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
+	c.reset()
+
+	if err := ctx.Err(); err != nil {
+		c.Vulnerable = result.Error
+
+		return err
+	}
+
 	if profile == nil {
 		c.Vulnerable = result.Error
 

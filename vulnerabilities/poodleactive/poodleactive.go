@@ -12,9 +12,9 @@ import (
 
 	"github.com/jsandas/starttls-go/starttls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodlecommon"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -179,6 +179,14 @@ func RunCheckWithProfile(
 	kind OracleKind,
 	probeVariant VariantProbeFunc,
 ) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return ResultError, err
+	}
+
+	if profile == nil || profile.Host == "" || profile.Port == "" {
+		return ResultError, errors.New("valid TLS profile with host and port is required")
+	}
+
 	if !poodlecommon.HasTLSCBCSupport(profile) {
 		return ResultNotVulnerable, nil
 	}

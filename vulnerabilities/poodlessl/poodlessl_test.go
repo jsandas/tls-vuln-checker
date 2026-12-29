@@ -3,11 +3,13 @@ package poodlessl
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -56,7 +58,7 @@ func TestCheckWithProfileLegacyAndDHECBCSuites(t *testing.T) {
 			},
 		}
 
-		if err := check.CheckWithProfile(profile); err != nil {
+		if err := check.CheckWithProfile(context.Background(), profile); err != nil {
 			t.Fatalf("unexpected error for suite 0x%04x: %v", suite, err)
 		}
 
@@ -81,8 +83,13 @@ func TestCheckContextPropagatesContext(t *testing.T) {
 		},
 	}
 
-	if err := check.CheckContext(ctx, "example.com", "443"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	err := check.CheckContext(ctx, "example.com", "443")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	if check.Status() != result.Error {
+		t.Fatalf("expected status=%s, got %s", result.Error, check.Status())
 	}
 
 	if !errors.Is(gotErr, context.Canceled) {
@@ -154,5 +161,34 @@ func TestCheckPropagatesProfilerError(t *testing.T) {
 
 	if check.Vulnerable != result.Error {
 		t.Fatalf("expected vulnerable=%s, got %s", result.Error, check.Vulnerable)
+	}
+}
+
+func TestCheckWithProfileNilAndCanceledAndTransport(t *testing.T) {
+	t.Parallel()
+
+	var check POODLESSL
+	if err := check.CheckWithProfile(context.Background(), nil); err == nil || check.Status() != result.Error {
+		t.Fatalf("expected error for nil profile, got err=%v status=%s", err, check.Status())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := check.CheckWithProfile(ctx, &tlsprofile.Profile{}); !errors.Is(err, context.Canceled) || check.Status() != result.Error {
+		t.Fatalf("expected context.Canceled, got err=%v status=%s", err, check.Status())
+	}
+
+	dialErr := errors.New("custom dial error")
+	called := false
+	transport := POODLESSL{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			called = true
+
+			return nil, dialErr
+		},
+		Timeout: 2 * time.Second,
+	}
+	if err := transport.Check("example.com", "443"); !called || !errors.Is(err, dialErr) || transport.Status() != result.Error {
+		t.Fatalf("expected custom dial error, got called=%v err=%v status=%s", called, err, transport.Status())
 	}
 }

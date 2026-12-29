@@ -15,8 +15,9 @@ import (
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 const (
@@ -62,13 +63,34 @@ var staticRSACipherSuites = []uint16{
 	ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
 }
 
+var _ result.ProfileChecker = (*ROBOT)(nil)
+
 // ROBOT checks for Bleichenbacher RSA PKCS#1 v1.5 oracle differences (CVE-2017-13099).
 type ROBOT struct {
-	Vulnerable  string                                                               `json:"vulnerable"`
-	DialContext func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
-	StartTLS    func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
+	Vulnerable     string                 `json:"vulnerable"`
+	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+	DialContext    result.DialFunc        `json:"-"`
+	StartTLS       result.StartTLSFunc    `json:"-"`
+	Timeout        time.Duration          `json:"-"`
 
 	probeVector func(ctx context.Context, host, port string, vector probeVector) (string, error)
+}
+
+// Status returns the result status string for the check.
+func (r *ROBOT) Status() string {
+	return r.Vulnerable
+}
+
+func (r *ROBOT) reset() {
+	r.Vulnerable = ""
+}
+
+func (r *ROBOT) checkTimeout() time.Duration {
+	if r != nil && r.Timeout > 0 {
+		return r.Timeout
+	}
+
+	return defaultCheckTimeout
 }
 
 func (r *ROBOT) dialFunc() func(context.Context, string, string) (net.Conn, error) {
@@ -98,7 +120,7 @@ func (r *ROBOT) probeVectorFn() func(context.Context, string, string, probeVecto
 // Check executes the ROBOT probe set and compares server responses across
 // valid and malformed PKCS#1 v1.5 RSA ClientKeyExchange vectors.
 func (r *ROBOT) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), r.checkTimeout())
 	defer cancel()
 
 	return r.CheckContext(ctx, host, port)
@@ -106,6 +128,71 @@ func (r *ROBOT) Check(host, port string) error {
 
 // CheckContext executes the ROBOT check using ctx for cancellation and deadlines.
 func (r *ROBOT) CheckContext(ctx context.Context, host, port string) error {
+	r.reset()
+
+	if host == "" || port == "" {
+		r.Vulnerable = result.Error
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		r.Vulnerable = result.Error
+
+		return err
+	}
+
+	if r.ProfileBuilder != nil {
+		profile, err := r.ProfileBuilder(ctx, host, port)
+		if err != nil {
+			r.Vulnerable = result.Error
+
+			return err
+		}
+
+		return r.CheckWithProfile(ctx, profile)
+	}
+
+	return r.runProbe(ctx, host, port)
+}
+
+// CheckWithProfile evaluates profile and runs the ROBOT probe when TLS 1.0-1.2 is supported
+// and the leaf certificate public key (when present) is an RSA key.
+func (r *ROBOT) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
+	r.reset()
+
+	if err := ctx.Err(); err != nil {
+		r.Vulnerable = result.Error
+
+		return err
+	}
+
+	if profile == nil || profile.Host == "" || profile.Port == "" {
+		r.Vulnerable = result.Error
+
+		return errors.New("valid TLS profile with host and port is required")
+	}
+
+	if !profile.SupportsVersion(ftls.VersionTLS10) &&
+		!profile.SupportsVersion(ftls.VersionTLS11) &&
+		!profile.SupportsVersion(ftls.VersionTLS12) {
+		r.Vulnerable = result.NotVulnerable
+
+		return nil
+	}
+
+	if pub := profile.PublicKey(); pub != nil {
+		if _, ok := pub.(*rsa.PublicKey); !ok {
+			r.Vulnerable = result.NotVulnerable
+
+			return nil
+		}
+	}
+
+	return r.runProbe(ctx, profile.Host, profile.Port)
+}
+
+func (r *ROBOT) runProbe(ctx context.Context, host, port string) error {
 	probeFn := r.probeVectorFn()
 	validSig, err := probeFn(ctx, host, port, vectorValid)
 	if err != nil {

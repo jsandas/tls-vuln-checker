@@ -11,8 +11,8 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -71,13 +71,34 @@ var legacyCipherSuites = []uint16{
 	ftls.TLS_RSA_WITH_RC4_128_MD5,
 }
 
+var _ result.ProfileChecker = (*Heartbleed)(nil)
+
 // Heartbleed checks for the OpenSSL Heartbleed vulnerability (CVE-2014-0160).
 type Heartbleed struct {
-	Vulnerable       string                                                               `json:"vulnerable"`
-	ExtensionEnabled bool                                                                 `json:"extension"`
-	ProfileBuilder   tlsprofile.BuilderFunc                                               `json:"-"`
-	DialContext      func(ctx context.Context, network, address string) (net.Conn, error) `json:"-"`
-	StartTLS         func(ctx context.Context, conn net.Conn, port string) error          `json:"-"`
+	Vulnerable       string                 `json:"vulnerable"`
+	ExtensionEnabled bool                   `json:"extensionEnabled"`
+	ProfileBuilder   tlsprofile.BuilderFunc `json:"-"`
+	DialContext      result.DialFunc        `json:"-"`
+	StartTLS         result.StartTLSFunc    `json:"-"`
+	Timeout          time.Duration          `json:"-"`
+}
+
+// Status returns the result status string for the check.
+func (h *Heartbleed) Status() string {
+	return h.Vulnerable
+}
+
+func (h *Heartbleed) reset() {
+	h.Vulnerable = ""
+	h.ExtensionEnabled = false
+}
+
+func (h *Heartbleed) checkTimeout() time.Duration {
+	if h != nil && h.Timeout > 0 {
+		return h.Timeout
+	}
+
+	return defaultCheckTimeout
 }
 
 func (h *Heartbleed) profileBuilderFunc() tlsprofile.BuilderFunc {
@@ -85,10 +106,11 @@ func (h *Heartbleed) profileBuilderFunc() tlsprofile.BuilderFunc {
 		return h.ProfileBuilder
 	}
 
-	if h.DialContext != nil || h.StartTLS != nil {
+	if h.DialContext != nil || h.StartTLS != nil || h.Timeout > 0 {
 		p := &tlsprofile.Profiler{
 			DialContext: h.DialContext,
 			StartTLS:    h.StartTLS,
+			Timeout:     h.Timeout,
 		}
 
 		return p.Build
@@ -99,7 +121,7 @@ func (h *Heartbleed) profileBuilderFunc() tlsprofile.BuilderFunc {
 
 // Check tests for Heartbleed using a default timeout.
 func (h *Heartbleed) Check(host string, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), h.checkTimeout())
 	defer cancel()
 
 	return h.CheckContext(ctx, host, port)
@@ -107,9 +129,10 @@ func (h *Heartbleed) Check(host string, port string) error {
 
 // CheckContext tests for Heartbleed using ctx for cancellation and deadlines.
 func (h *Heartbleed) CheckContext(ctx context.Context, host string, port string) error {
+	h.reset()
+
 	profile, err := h.profileBuilderFunc()(ctx, host, port)
 	if err != nil {
-		h.ExtensionEnabled = false
 		h.Vulnerable = result.Error
 
 		return err
@@ -120,7 +143,13 @@ func (h *Heartbleed) CheckContext(ctx context.Context, host string, port string)
 
 // CheckWithProfile evaluates profile and probes TLS 1.2 → 1.1 → 1.0 for Heartbleed.
 func (h *Heartbleed) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
-	h.ExtensionEnabled = false
+	h.reset()
+
+	if err := ctx.Err(); err != nil {
+		h.Vulnerable = result.Error
+
+		return err
+	}
 
 	if profile == nil || profile.Host == "" || profile.Port == "" {
 		h.Vulnerable = result.Error
@@ -166,7 +195,7 @@ func (h *Heartbleed) CheckWithProfile(ctx context.Context, profile *tlsprofile.P
 
 // CheckVersionContext probes a specific TLS version (TLS 1.0–1.2) for Heartbleed.
 func (h *Heartbleed) CheckVersionContext(ctx context.Context, host, port string, version uint16) error {
-	h.ExtensionEnabled = false
+	h.reset()
 
 	if version < ftls.VersionTLS10 || version > ftls.VersionTLS12 {
 		h.Vulnerable = result.NotVulnerable

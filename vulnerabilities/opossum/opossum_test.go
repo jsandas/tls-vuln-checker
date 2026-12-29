@@ -13,8 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 func TestFormatHostHeader(t *testing.T) {
@@ -66,7 +67,7 @@ func TestHTTPUpgradeScenarios(t *testing.T) {
 		if err := check.Check("example.com", "443"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.NotVulnerable || check.Protocol != protocolImplicitTLS || check.Signal != signalImplicitTLSOnly {
+		if check.Vulnerable != result.NotVulnerable || check.Protocol != ProtocolImplicitTLS || check.Signal != SignalImplicitTLSOnly {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -83,7 +84,7 @@ func TestHTTPUpgradeScenarios(t *testing.T) {
 		if err := check.Check("example.com", "80"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.NotVulnerable || check.Signal != signalNone {
+		if check.Vulnerable != result.NotVulnerable || check.Signal != SignalNone {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -100,7 +101,7 @@ func TestHTTPUpgradeScenarios(t *testing.T) {
 		if err := check.Check("example.com", "80"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.NotVulnerable || check.Signal != signalNone {
+		if check.Vulnerable != result.NotVulnerable || check.Signal != SignalNone {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -135,7 +136,7 @@ func TestHTTPUpgradeScenarios(t *testing.T) {
 		if err := check.Check("example.com", "8080"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.Vulnerable || check.Signal != signalHTTPTLSUpgrade {
+		if check.Vulnerable != result.Vulnerable || check.Signal != SignalHTTPTLSUpgrade {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -160,7 +161,7 @@ func TestSMTPSTARTTLSDesync(t *testing.T) {
 		if err := check.Check("mail.example.com", "25"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.NotVulnerable || check.Protocol != protocolSMTP {
+		if check.Vulnerable != result.NotVulnerable || check.Protocol != ProtocolSMTP {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -193,7 +194,7 @@ func TestSMTPSTARTTLSDesync(t *testing.T) {
 		if err := check.Check("mail.example.com", "587"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if check.Vulnerable != result.Vulnerable || check.Protocol != protocolSMTP || check.Signal != signalSTARTTLSCommandInjection {
+		if check.Vulnerable != result.Vulnerable || check.Protocol != ProtocolSMTP || check.Signal != SignalSTARTTLSCommandInjection {
 			t.Fatalf("unexpected result: %+v", check)
 		}
 	})
@@ -248,9 +249,9 @@ func TestSTARTTLSDesyncProtocolsAndErrors(t *testing.T) {
 		injected string
 		benign   string
 	}{
-		{"imap", "143", protocolIMAP, "* OK IMAP ready\r\n", "a001 OK Begin TLS\r\n", "a001 NO disabled\r\n", "a002 OK NOOP\r\n", "a002 BAD\r\n"},
-		{"pop3", "110", protocolPOP3, "+OK POP3 ready\r\n", "+OK Begin TLS\r\n", "-ERR disabled\r\n", "+OK\r\n", "-ERR\r\n"},
-		{"ftp", "21", protocolFTP, "220-Banner\r\n220 FTP ready\r\n", "234 Proceed\r\n", "500 Nope\r\n", "200 NOOP ok\r\n", "500 bad\r\n"},
+		{"imap", "143", ProtocolIMAP, "* OK IMAP ready\r\n", "a001 OK Begin TLS\r\n", "a001 NO disabled\r\n", "a002 OK NOOP\r\n", "a002 BAD\r\n"},
+		{"pop3", "110", ProtocolPOP3, "+OK POP3 ready\r\n", "+OK Begin TLS\r\n", "-ERR disabled\r\n", "+OK\r\n", "-ERR\r\n"},
+		{"ftp", "21", ProtocolFTP, "220-Banner\r\n220 FTP ready\r\n", "234 Proceed\r\n", "500 Nope\r\n", "200 NOOP ok\r\n", "500 bad\r\n"},
 	}
 
 	for _, tc := range protocols {
@@ -277,7 +278,7 @@ func TestSTARTTLSDesyncProtocolsAndErrors(t *testing.T) {
 			if err := check.Check("mail.example.com", tc.port); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if check.Vulnerable != result.Vulnerable || check.Protocol != tc.protocol || check.Signal != signalSTARTTLSCommandInjection {
+			if check.Vulnerable != result.Vulnerable || check.Protocol != tc.protocol || check.Signal != SignalSTARTTLSCommandInjection {
 				t.Fatalf("unexpected result: %+v", check)
 			}
 		})
@@ -452,7 +453,7 @@ func TestHTTPUpgradeRetryAndImplicitTLSDetection(t *testing.T) {
 		if err := c.Check("example.com", "80"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if c.Vulnerable != result.Vulnerable || c.Signal != signalHTTPTLSUpgrade {
+		if c.Vulnerable != result.Vulnerable || c.Signal != SignalHTTPTLSUpgrade {
 			t.Fatalf("unexpected result: %+v", c)
 		}
 	})
@@ -474,7 +475,7 @@ func TestHTTPUpgradeRetryAndImplicitTLSDetection(t *testing.T) {
 		if err := c.Check("example.com", "80"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if c.Vulnerable != result.NotVulnerable || c.Protocol != protocolImplicitTLS {
+		if c.Vulnerable != result.NotVulnerable || c.Protocol != ProtocolImplicitTLS {
 			t.Fatalf("unexpected result: %+v", c)
 		}
 	})
@@ -522,7 +523,7 @@ func TestHTTPUpgradeRetryAndImplicitTLSDetection(t *testing.T) {
 		if err := c.Check("example.com", "443"); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if c.Vulnerable != result.NotVulnerable || c.Protocol != protocolImplicitTLS {
+		if c.Vulnerable != result.NotVulnerable || c.Protocol != ProtocolImplicitTLS {
 			t.Fatalf("unexpected result: %+v", c)
 		}
 	})
@@ -570,4 +571,56 @@ func TestHTTPUpgradeRetryAndImplicitTLSDetection(t *testing.T) {
 			t.Fatal("expected malformed header error")
 		}
 	})
+}
+
+func TestCheckConsistencyAndProfileBehavior(t *testing.T) {
+	t.Parallel()
+
+	// Seed metadata then verify empty host/port, canceled ctx, and nil profile reset it.
+	op := Opossum{
+		Vulnerable: result.Vulnerable,
+		Protocol:   ProtocolSMTP,
+		Signal:     SignalSTARTTLSCommandInjection,
+	}
+	if err := op.CheckContext(context.Background(), "", "80"); err == nil || op.Status() != result.Error || op.Protocol != "" || op.Signal != SignalNone {
+		t.Fatalf("expected reset error for empty host, got err=%v state=%+v", err, op)
+	}
+	if err := op.CheckContext(context.Background(), "example.com", ""); err == nil || op.Status() != result.Error || op.Protocol != "" || op.Signal != SignalNone {
+		t.Fatalf("expected reset error for empty port, got err=%v state=%+v", err, op)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := op.CheckContext(ctx, "example.com", "80"); !errors.Is(err, context.Canceled) || op.Status() != result.Error || op.Signal != SignalNone {
+		t.Fatalf("expected context.Canceled, got err=%v state=%+v", err, op)
+	}
+	if err := op.CheckWithProfile(ctx, &tlsprofile.Profile{Host: "example.com", Port: "443"}); !errors.Is(err, context.Canceled) || op.Status() != result.Error || op.Signal != SignalNone {
+		t.Fatalf("expected context.Canceled from CheckWithProfile, got err=%v state=%+v", err, op)
+	}
+	if err := op.CheckWithProfile(context.Background(), nil); err == nil || op.Status() != result.Error || op.Signal != SignalNone {
+		t.Fatalf("expected error for nil profile, got err=%v state=%+v", err, op)
+	}
+
+	// ProfileBuilder delegates to CheckWithProfile without recursion and respects Timeout.
+	dialErr := errors.New("dial boom")
+	dialCalled := false
+	opBuilder := Opossum{
+		Timeout: 250 * time.Millisecond,
+		ProfileBuilder: func(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
+			if _, ok := ctx.Deadline(); !ok {
+				return nil, errors.New("expected deadline from Check")
+			}
+
+			return &tlsprofile.Profile{Host: host, Port: port}, nil
+		},
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dialCalled = true
+
+			return nil, dialErr
+		},
+	}
+	err := opBuilder.Check("example.com", "443")
+	if !dialCalled || !errors.Is(err, dialErr) || opBuilder.Status() != result.Error {
+		t.Fatalf("expected delegated dial error, got called=%v err=%v status=%s", dialCalled, err, opBuilder.Status())
+	}
 }

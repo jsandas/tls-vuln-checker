@@ -3,6 +3,7 @@
 package integrationtests
 
 import (
+	"context"
 	"testing"
 
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/beast"
@@ -12,6 +13,7 @@ import (
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/logjam"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodlessl"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/rc4"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 )
 
 type supportCase struct {
@@ -46,7 +48,7 @@ func TestRC4(t *testing.T) {
 			t.Logf("scenario: %s", tc.reason)
 
 			var check rc4.RC4
-			if err := check.CheckWithProfile(profileForEndpoint(t, tc.endpoint)); err != nil {
+			if err := check.CheckWithProfile(context.Background(), profileForEndpoint(t, tc.endpoint)); err != nil {
 				t.Fatalf("rc4 check failed: %v", err)
 			}
 
@@ -86,7 +88,7 @@ func TestBEAST(t *testing.T) {
 			t.Logf("scenario: %s", tc.reason)
 
 			var check beast.BEAST
-			if err := check.CheckWithProfile(profileForEndpoint(t, tc.endpoint)); err != nil {
+			if err := check.CheckWithProfile(context.Background(), profileForEndpoint(t, tc.endpoint)); err != nil {
 				t.Fatalf("beast check failed: %v", err)
 			}
 
@@ -104,26 +106,26 @@ func TestDROWN(t *testing.T) {
 	}{
 		{
 			endpoint:       epPatchedTLS12TLS13,
-			expected:       "no",
-			expectedSignal: "none",
+			expected:       result.NotVulnerable,
+			expectedSignal: drown.SignalNone,
 			reason:         "OpenSSL 3.5.7 disables SSLv2 and export RSA suites",
 		},
 		{
 			endpoint:       epVulnSSLv2TLS12,
-			expected:       "yes",
-			expectedSignal: "sslv2_supported",
+			expected:       result.Vulnerable,
+			expectedSignal: drown.SignalSSLv2Supported,
 			reason:         "OpenSSL 1.0.1f SSLv2 config enables SSLv2 directly",
 		},
 		{
 			endpoint:       epPostfixSMTP,
-			expected:       "no",
-			expectedSignal: "export_cipher_risk",
+			expected:       result.NotVulnerable,
+			expectedSignal: drown.SignalExportCipherRisk,
 			reason:         "Postfix 2.11.0 port 25 uses smtpd_tls_ciphers=export, but OpenSSL 1.0.1f in this image is built with no-ssl2",
 		},
 		{
 			endpoint:       epPostfixSubmission,
-			expected:       "no",
-			expectedSignal: "none",
+			expected:       result.NotVulnerable,
+			expectedSignal: drown.SignalNone,
 			reason:         "Postfix 2.11.0 port 587 uses smtpd_tls_mandatory_ciphers=medium (no export suites) and OpenSSL is built with no-ssl2",
 		},
 	}
@@ -135,7 +137,7 @@ func TestDROWN(t *testing.T) {
 			t.Logf("scenario: %s", tc.reason)
 
 			var check drown.DROWN
-			if err := check.CheckWithProfile(profileForEndpoint(t, tc.endpoint)); err != nil {
+			if err := check.CheckWithProfile(context.Background(), profileForEndpoint(t, tc.endpoint)); err != nil {
 				t.Fatalf("drown check failed: %v", err)
 			}
 
@@ -179,7 +181,7 @@ func TestPOODLESSL(t *testing.T) {
 			t.Logf("scenario: %s", tc.reason)
 
 			var check poodlessl.POODLESSL
-			if err := check.CheckWithProfile(profileForEndpoint(t, tc.endpoint)); err != nil {
+			if err := check.CheckWithProfile(context.Background(), profileForEndpoint(t, tc.endpoint)); err != nil {
 				t.Fatalf("poodlessl check failed: %v", err)
 			}
 
@@ -214,7 +216,7 @@ func TestCRIME(t *testing.T) {
 			t.Logf("scenario: %s", tc.reason)
 
 			var check crime.CRIME
-			if err := check.CheckWithProfile(profileForEndpoint(t, tc.endpoint)); err != nil {
+			if err := check.CheckWithProfile(context.Background(), profileForEndpoint(t, tc.endpoint)); err != nil {
 				t.Fatalf("crime check failed: %v", err)
 			}
 
@@ -249,7 +251,7 @@ func TestFREAK(t *testing.T) {
 			t.Logf("scenario: %s", tc.reason)
 
 			var check freak.FREAK
-			if err := check.CheckWithProfile(profileForEndpoint(t, tc.endpoint)); err != nil {
+			if err := check.CheckWithProfile(context.Background(), profileForEndpoint(t, tc.endpoint)); err != nil {
 				t.Fatalf("freak check failed: %v", err)
 			}
 
@@ -284,7 +286,7 @@ func TestLOGJAM(t *testing.T) {
 			t.Logf("scenario: %s", tc.reason)
 
 			var check logjam.LOGJAM
-			if err := check.CheckWithProfile(profileForEndpoint(t, tc.endpoint)); err != nil {
+			if err := check.CheckWithProfile(context.Background(), profileForEndpoint(t, tc.endpoint)); err != nil {
 				t.Fatalf("logjam check failed: %v", err)
 			}
 
@@ -303,6 +305,6 @@ func TestSupportCheckEndToEnd(t *testing.T) {
 		t.Fatalf("rc4 end-to-end check failed: %v", err)
 	}
 
-	assertVuln(t, "rc4_e2e_"+epPatchedTLS12TLS13.name, check.Vulnerable, "no",
+	assertVuln(t, "rc4_e2e_"+epPatchedTLS12TLS13.name, check.Vulnerable, result.NotVulnerable,
 		"smoke test confirming Check() builds a TLS profile end-to-end on patched OpenSSL 3.5.7")
 }

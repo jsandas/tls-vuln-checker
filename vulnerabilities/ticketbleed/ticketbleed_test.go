@@ -14,9 +14,10 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
 func buildServerHello(t *testing.T, sessionID []byte) []byte {
@@ -569,5 +570,77 @@ func TestTicketbleedHelpers(t *testing.T) {
 	_, _ = tap.Read(buf)
 	if !tap.extendedMasterSecret {
 		t.Fatal("expected extendedMasterSecret=true on tap")
+	}
+}
+
+func TestCheckConsistencyAndProfileBehavior(t *testing.T) {
+	t.Parallel()
+
+	// Empty host/port validation.
+	var tb Ticketbleed
+	if err := tb.CheckContext(context.Background(), "", "443"); err == nil || tb.Status() != result.Error {
+		t.Fatalf("expected empty host error, got err=%v status=%s", err, tb.Status())
+	}
+	if err := tb.CheckContext(context.Background(), "example.com", ""); err == nil || tb.Status() != result.Error {
+		t.Fatalf("expected empty port error, got err=%v status=%s", err, tb.Status())
+	}
+
+	// Pre-canceled context.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := tb.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) || tb.Status() != result.Error {
+		t.Fatalf("expected context.Canceled, got err=%v status=%s", err, tb.Status())
+	}
+	if err := tb.CheckWithProfile(ctx, &tlsprofile.Profile{Host: "example.com", Port: "443"}); !errors.Is(err, context.Canceled) || tb.Status() != result.Error {
+		t.Fatalf("expected context.Canceled from CheckWithProfile, got err=%v status=%s", err, tb.Status())
+	}
+
+	// Invalid profiles.
+	if err := tb.CheckWithProfile(context.Background(), nil); err == nil || tb.Status() != result.Error {
+		t.Fatalf("expected error for nil profile, got err=%v status=%s", err, tb.Status())
+	}
+	if err := tb.CheckWithProfile(context.Background(), &tlsprofile.Profile{Host: "example.com"}); err == nil || tb.Status() != result.Error {
+		t.Fatalf("expected error for empty port profile, got err=%v status=%s", err, tb.Status())
+	}
+
+	// TLS 1.3-only profile short-circuits without probing.
+	probeCalled := false
+	tbProbe := Ticketbleed{
+		probe: func(context.Context, string, string) (bool, error) {
+			probeCalled = true
+
+			return true, nil
+		},
+	}
+	if err := tbProbe.CheckWithProfile(context.Background(), &tlsprofile.Profile{
+		Host:              "example.com",
+		Port:              "443",
+		SupportedVersions: []uint16{ftls.VersionTLS13},
+	}); err != nil || tbProbe.Status() != result.NotVulnerable || probeCalled {
+		t.Fatalf("expected TLS 1.3 short-circuit, got err=%v status=%s called=%v", err, tbProbe.Status(), probeCalled)
+	}
+
+	// TLS 1.2 profile runs probe and ProfileBuilder delegates without recursion.
+	tbBuilder := Ticketbleed{
+		Timeout: 250 * time.Millisecond,
+		ProfileBuilder: func(ctx context.Context, host, port string) (*tlsprofile.Profile, error) {
+			if _, ok := ctx.Deadline(); !ok {
+				return nil, errors.New("expected deadline from Check")
+			}
+
+			return &tlsprofile.Profile{
+				Host:              host,
+				Port:              port,
+				SupportedVersions: []uint16{ftls.VersionTLS12},
+			}, nil
+		},
+		probe: func(context.Context, string, string) (bool, error) {
+			probeCalled = true
+
+			return true, nil
+		},
+	}
+	if err := tbBuilder.Check("example.com", "443"); err != nil || !probeCalled || tbBuilder.Status() != result.Vulnerable {
+		t.Fatalf("expected vulnerable via ProfileBuilder, got err=%v called=%v status=%s", err, probeCalled, tbBuilder.Status())
 	}
 }

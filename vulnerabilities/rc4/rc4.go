@@ -2,11 +2,12 @@ package rc4
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
 
-	"github.com/jsandas/tls-vuln-checker/v2/internal/result"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
 )
 
@@ -37,10 +38,32 @@ var sslv2RC4Suites = []uint32{
 	ftls.SSL2_RC4_64_WITH_MD5,
 }
 
+var _ result.ProfileChecker = (*RC4)(nil)
+
 // RC4 checks for RC4 cipher suite support (CVE-2013-2566).
 type RC4 struct {
 	Vulnerable     string                 `json:"vulnerable"`
 	ProfileBuilder tlsprofile.BuilderFunc `json:"-"`
+	DialContext    result.DialFunc        `json:"-"`
+	StartTLS       result.StartTLSFunc    `json:"-"`
+	Timeout        time.Duration          `json:"-"`
+}
+
+// Status returns the result status string for the check.
+func (r *RC4) Status() string {
+	return r.Vulnerable
+}
+
+func (r *RC4) reset() {
+	r.Vulnerable = ""
+}
+
+func (r *RC4) checkTimeout() time.Duration {
+	if r != nil && r.Timeout > 0 {
+		return r.Timeout
+	}
+
+	return defaultCheckTimeout
 }
 
 func (r *RC4) profileBuilder() tlsprofile.BuilderFunc {
@@ -48,12 +71,22 @@ func (r *RC4) profileBuilder() tlsprofile.BuilderFunc {
 		return r.ProfileBuilder
 	}
 
+	if r != nil && (r.DialContext != nil || r.StartTLS != nil || r.Timeout > 0) {
+		p := &tlsprofile.Profiler{
+			DialContext: r.DialContext,
+			StartTLS:    r.StartTLS,
+			Timeout:     r.Timeout,
+		}
+
+		return p.Build
+	}
+
 	return tlsprofile.Build
 }
 
 // Check reports vulnerable when the server supports any RC4 TLS or SSLv2 suite.
 func (r *RC4) Check(host, port string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultCheckTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), r.checkTimeout())
 	defer cancel()
 
 	return r.CheckContext(ctx, host, port)
@@ -61,6 +94,8 @@ func (r *RC4) Check(host, port string) error {
 
 // CheckContext reports vulnerable for RC4 cipher support using ctx.
 func (r *RC4) CheckContext(ctx context.Context, host, port string) error {
+	r.reset()
+
 	profile, err := r.profileBuilder()(ctx, host, port)
 	if err != nil {
 		r.Vulnerable = result.Error
@@ -68,11 +103,25 @@ func (r *RC4) CheckContext(ctx context.Context, host, port string) error {
 		return err
 	}
 
-	return r.CheckWithProfile(profile)
+	return r.CheckWithProfile(ctx, profile)
 }
 
 // CheckWithProfile evaluates an already-collected TLS profile for RC4 cipher support.
-func (r *RC4) CheckWithProfile(profile *tlsprofile.Profile) error {
+func (r *RC4) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
+	r.reset()
+
+	if err := ctx.Err(); err != nil {
+		r.Vulnerable = result.Error
+
+		return err
+	}
+
+	if profile == nil {
+		r.Vulnerable = result.Error
+
+		return errors.New("profile is required")
+	}
+
 	for _, suite := range rc4Suites {
 		if profile.SupportsCipherSuite(suite) {
 			r.Vulnerable = result.Vulnerable
