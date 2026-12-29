@@ -158,6 +158,11 @@ func (r *ROBOT) CheckContext(ctx context.Context, host, port string) error {
 
 // CheckWithProfile evaluates profile and runs the ROBOT probe when TLS 1.0-1.2 is supported
 // and the leaf certificate public key (when present) is an RSA key.
+//
+// Note: the absence of static RSA cipher suites in profile.SupportedCipherSuites is
+// intentionally NOT a short-circuit condition — TLS_RSA_WITH_AES_256_CBC_SHA256 is not
+// probed by Go's crypto/tls cipher list in tlsprofile, so relying on it would cause
+// false negatives.
 func (r *ROBOT) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
 	r.reset()
 

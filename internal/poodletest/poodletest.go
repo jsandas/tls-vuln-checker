@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -253,10 +254,10 @@ func RunTransportSuite(
 		t.Parallel()
 
 		dialErr := errors.New("custom dial error")
-		dialCalled := false
+		var dialCalled atomic.Bool
 		check := newChecker(
 			func(context.Context, string, string) (net.Conn, error) {
-				dialCalled = true
+				dialCalled.Store(true)
 
 				return nil, dialErr
 			},
@@ -268,7 +269,7 @@ func RunTransportSuite(
 		)
 
 		err := check.CheckWithProfile(context.Background(), CBCProfile())
-		if !dialCalled {
+		if !dialCalled.Load() {
 			t.Fatal("expected custom DialContext to be used by fallback Prober")
 		}
 		if !errors.Is(err, dialErr) {
@@ -283,10 +284,10 @@ func RunTransportSuite(
 		t.Parallel()
 
 		dialErr := errors.New("custom profiler dial error")
-		dialCalled := false
+		var dialCalled atomic.Bool
 		check := newChecker(
 			func(context.Context, string, string) (net.Conn, error) {
-				dialCalled = true
+				dialCalled.Store(true)
 
 				return nil, dialErr
 			},
@@ -298,7 +299,7 @@ func RunTransportSuite(
 		)
 
 		err := check.CheckContext(context.Background(), "example.com", "443")
-		if !dialCalled {
+		if !dialCalled.Load() {
 			t.Fatal("expected custom DialContext to be used by fallback Profiler")
 		}
 		if !errors.Is(err, dialErr) {

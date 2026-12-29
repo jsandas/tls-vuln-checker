@@ -9,6 +9,7 @@ import (
 
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/goldendoodle"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodletls"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/sleepingpoodle"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/zombiepoodle"
 )
@@ -23,17 +24,17 @@ func poodleActiveCases() []poodleActiveCase {
 	return []poodleActiveCase{
 		{
 			endpoint: epPatchedTLS12TLS13,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "OpenSSL 3.5.7 uses constant-time CBC handling and rejects malformed padding cleanly",
 		},
 		{
 			endpoint: epPostfixSMTP,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "OpenSSL 1.0.1f in Postfix 2.11.0 SMTP STARTTLS does not expose this CBC padding oracle",
 		},
 		{
 			endpoint: epPostfixSubmission,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "OpenSSL 1.0.1f in Postfix 2.11.0 submission STARTTLS does not expose this CBC padding oracle",
 		},
 	}

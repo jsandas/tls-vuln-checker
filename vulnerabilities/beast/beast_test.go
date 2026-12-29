@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,10 +147,10 @@ func TestCheckTransportWiring(t *testing.T) {
 	t.Parallel()
 
 	dialErr := errors.New("custom dial error")
-	called := false
+	var called atomic.Bool
 	check := BEAST{
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
-			called = true
+			called.Store(true)
 
 			return nil, dialErr
 		},
@@ -157,7 +158,7 @@ func TestCheckTransportWiring(t *testing.T) {
 	}
 
 	err := check.Check("example.com", "443")
-	if !called || !errors.Is(err, dialErr) || check.Status() != result.Error {
-		t.Fatalf("expected custom dial error, got called=%v err=%v status=%s", called, err, check.Status())
+	if !called.Load() || !errors.Is(err, dialErr) || check.Status() != result.Error {
+		t.Fatalf("expected custom dial error, got called=%v err=%v status=%s", called.Load(), err, check.Status())
 	}
 }

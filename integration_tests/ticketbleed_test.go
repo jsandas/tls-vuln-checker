@@ -5,6 +5,7 @@ package integrationtests
 import (
 	"testing"
 
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/ticketbleed"
 )
 
@@ -16,17 +17,17 @@ func TestTicketbleed(t *testing.T) {
 	}{
 		{
 			endpoint: epPatchedTLS12TLS13,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "OpenSSL 3.5.7 is not affected by CVE-2016-9244",
 		},
 		{
 			endpoint: epPostfixSMTP,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "Postfix 2.11.0 SMTP STARTTLS with OpenSSL 1.0.1f is not affected by CVE-2016-9244",
 		},
 		{
 			endpoint: epPostfixSubmission,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "Postfix 2.11.0 submission STARTTLS with OpenSSL 1.0.1f is not affected by CVE-2016-9244",
 		},
 	}

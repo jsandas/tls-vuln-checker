@@ -1,3 +1,5 @@
+// Package result provides the shared status contract used by every
+// vulnerability check in tls-vuln-checker.
 package result
 
 import (
@@ -24,13 +26,17 @@ type StartTLSFunc = func(ctx context.Context, conn net.Conn, port string) error
 
 // Checker is implemented by every vulnerability check.
 type Checker interface {
+	// Check runs the check against host and port using the check's default timeout.
 	Check(host, port string) error
+	// CheckContext runs the check against host and port using ctx.
 	CheckContext(ctx context.Context, host, port string) error
+	// Status returns the check's most recent result ("yes", "no", or "error").
 	Status() string
 }
 
 // ProfileChecker is implemented by vulnerability checks that accept a pre-built TLS profile.
 type ProfileChecker interface {
 	Checker
+	// CheckWithProfile evaluates a previously collected TLS profile.
 	CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error
 }

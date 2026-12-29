@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/clientreneg"
+	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 )
 
 func TestClientInitiatedRenegotiation(t *testing.T) {
@@ -16,17 +17,17 @@ func TestClientInitiatedRenegotiation(t *testing.T) {
 	}{
 		{
 			endpoint: epPatchedTLS12TLS13,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "nginx 1.30.0 with OpenSSL 3.5.7 rejects client-initiated renegotiation",
 		},
 		{
 			endpoint: epPostfixSMTP,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 with OpenSSL 1.0.1f accepts client-initiated renegotiation over SMTP STARTTLS",
 		},
 		{
 			endpoint: epPostfixSubmission,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 with OpenSSL 1.0.1f accepts client-initiated renegotiation over submission STARTTLS",
 		},
 	}

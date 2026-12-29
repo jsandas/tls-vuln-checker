@@ -145,6 +145,10 @@ func RunCheck(
 	buildProfile ProfileBuilderFunc,
 	probeVariant VariantProbeFunc,
 ) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return ResultError, err
+	}
+
 	if buildProfile == nil {
 		buildProfile = tlsprofile.Build
 	}

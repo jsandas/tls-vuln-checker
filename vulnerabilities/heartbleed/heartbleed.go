@@ -102,11 +102,11 @@ func (h *Heartbleed) checkTimeout() time.Duration {
 }
 
 func (h *Heartbleed) profileBuilderFunc() tlsprofile.BuilderFunc {
-	if h.ProfileBuilder != nil {
+	if h != nil && h.ProfileBuilder != nil {
 		return h.ProfileBuilder
 	}
 
-	if h.DialContext != nil || h.StartTLS != nil || h.Timeout > 0 {
+	if h != nil && (h.DialContext != nil || h.StartTLS != nil || h.Timeout > 0) {
 		p := &tlsprofile.Profiler{
 			DialContext: h.DialContext,
 			StartTLS:    h.StartTLS,

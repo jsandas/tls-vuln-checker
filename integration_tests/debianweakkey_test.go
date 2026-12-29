@@ -159,7 +159,7 @@ func TestDebianWeakKeyEndToEnd(t *testing.T) {
 		t.Fatalf("debianweakkey end-to-end check failed: %v", err)
 	}
 
-	assertVuln(t, "debianweakkey_e2e_"+epPatchedTLS12TLS13.name, check.Vulnerable, "no",
+	assertVuln(t, "debianweakkey_e2e_"+epPatchedTLS12TLS13.name, check.Vulnerable, result.NotVulnerable,
 		"smoke test confirming 1-RTT Check() extracts certificate and checks blacklist")
 }
 
@@ -235,7 +235,7 @@ func TestDebianWeakKeyEmbeddedFS(t *testing.T) {
 		if err := check.Check(host, port); err != nil {
 			t.Fatalf("debianweakkey embedded FS Check() failed: %v", err)
 		}
-		assertVuln(t, "debianweakkey_embedded_e2e_"+epPatchedTLS12TLS13.name, check.Vulnerable, "no",
+		assertVuln(t, "debianweakkey_embedded_e2e_"+epPatchedTLS12TLS13.name, check.Vulnerable, result.NotVulnerable,
 			"test fixture certificate should not be a known Debian weak key")
 		if check.KeyType == "" || check.KeySize <= 0 {
 			t.Errorf("expected populated KeyType and KeySize, got type=%q size=%d", check.KeyType, check.KeySize)

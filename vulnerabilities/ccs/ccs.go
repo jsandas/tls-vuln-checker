@@ -86,11 +86,11 @@ func (ccs *CCSInjection) checkTimeout() time.Duration {
 }
 
 func (ccs *CCSInjection) profileBuilderFunc() tlsprofile.BuilderFunc {
-	if ccs.ProfileBuilder != nil {
+	if ccs != nil && ccs.ProfileBuilder != nil {
 		return ccs.ProfileBuilder
 	}
 
-	if ccs.DialContext != nil || ccs.StartTLS != nil || ccs.Timeout > 0 {
+	if ccs != nil && (ccs.DialContext != nil || ccs.StartTLS != nil || ccs.Timeout > 0) {
 		p := &tlsprofile.Profiler{
 			DialContext: ccs.DialContext,
 			StartTLS:    ccs.StartTLS,

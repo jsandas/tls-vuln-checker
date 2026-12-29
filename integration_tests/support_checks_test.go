@@ -26,17 +26,17 @@ func TestRC4(t *testing.T) {
 	cases := []supportCase{
 		{
 			endpoint: epPatchedTLS12TLS13,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "OpenSSL 3.5.7 with HIGH ciphers disables RC4",
 		},
 		{
 			endpoint: epPostfixSMTP,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 opportunistic SMTP STARTTLS enables RC4 suites",
 		},
 		{
 			endpoint: epPostfixSubmission,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 submission STARTTLS with medium ciphers still permits RC4 suites",
 		},
 	}
@@ -61,22 +61,22 @@ func TestBEAST(t *testing.T) {
 	cases := []supportCase{
 		{
 			endpoint: epPatchedTLS12TLS13,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "OpenSSL 3.5.7 disables SSL 3.0 and TLS 1.0",
 		},
 		{
 			endpoint: epVulnTLS10Plus,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "OpenSSL 1.0.1f with TLS 1.0 enabled accepts CBC cipher suites",
 		},
 		{
 			endpoint: epPostfixSMTP,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 SMTP STARTTLS accepts SSL 3.0/TLS 1.0 with CBC suites",
 		},
 		{
 			endpoint: epPostfixSubmission,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 submission STARTTLS accepts SSL 3.0/TLS 1.0 with CBC suites",
 		},
 	}
@@ -154,22 +154,22 @@ func TestPOODLESSL(t *testing.T) {
 	cases := []supportCase{
 		{
 			endpoint: epPatchedTLS12TLS13,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "OpenSSL 3.5.7 disables SSLv3",
 		},
 		{
 			endpoint: epVulnSSLv2TLS12,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "OpenSSL 1.0.1f broad config enables SSLv3 with CBC suites",
 		},
 		{
 			endpoint: epPostfixSMTP,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 SMTP STARTTLS enables SSLv3 with CBC suites",
 		},
 		{
 			endpoint: epPostfixSubmission,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 submission STARTTLS enables SSLv3 with CBC suites",
 		},
 	}
@@ -194,17 +194,17 @@ func TestCRIME(t *testing.T) {
 	cases := []supportCase{
 		{
 			endpoint: epPatchedTLS12TLS13,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "OpenSSL 3.5.7 disables TLS-level compression",
 		},
 		{
 			endpoint: epPostfixSMTP,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "Postfix 2.11.0 SMTP STARTTLS does not negotiate TLS compression",
 		},
 		{
 			endpoint: epPostfixSubmission,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "Postfix 2.11.0 submission STARTTLS does not negotiate TLS compression",
 		},
 	}
@@ -229,17 +229,17 @@ func TestFREAK(t *testing.T) {
 	cases := []supportCase{
 		{
 			endpoint: epPatchedTLS12TLS13,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "OpenSSL 3.5.7 disables export RSA suites",
 		},
 		{
 			endpoint: epPostfixSMTP,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 port 25 uses opportunistic TLS with smtpd_tls_ciphers=export",
 		},
 		{
 			endpoint: epPostfixSubmission,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "Postfix 2.11.0 port 587 sets smtpd_tls_security_level=encrypt, applying smtpd_tls_mandatory_ciphers=medium",
 		},
 	}
@@ -264,17 +264,17 @@ func TestLOGJAM(t *testing.T) {
 	cases := []supportCase{
 		{
 			endpoint: epPatchedTLS12TLS13,
-			expected: "no",
+			expected: result.NotVulnerable,
 			reason:   "OpenSSL 3.5.7 disables export DHE suites and weak DH groups",
 		},
 		{
 			endpoint: epPostfixSMTP,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 SMTP STARTTLS offers export DHE / weak DH parameters",
 		},
 		{
 			endpoint: epPostfixSubmission,
-			expected: "yes",
+			expected: result.Vulnerable,
 			reason:   "Postfix 2.11.0 submission STARTTLS negotiates weak DH parameters (<= 1024 bits)",
 		},
 	}

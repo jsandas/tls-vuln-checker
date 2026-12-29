@@ -1022,6 +1022,20 @@ func TestRunCheckAndDefaults(t *testing.T) {
 		t.Fatalf("expected (error, err), got (%s, %v)", res, err)
 	}
 
+	// RunCheck rejects pre-canceled ctx before invoking buildProfile.
+	canceledCtx, cancelRun := context.WithCancel(context.Background())
+	cancelRun()
+	builderCalled := false
+	if res, err := RunCheck(canceledCtx, "example.com", "443", KindPOODLETLS,
+		func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			builderCalled = true
+
+			return cbcProf, nil
+		},
+		nil); !errors.Is(err, context.Canceled) || res != ResultError || builderCalled {
+		t.Fatalf("expected (error, canceled) without calling builder, got (%s, %v, called=%v)", res, err, builderCalled)
+	}
+
 	// RunCheckWithProfile rejects nil profile, empty host/port, and pre-canceled ctx.
 	if res, err := RunCheckWithProfile(context.Background(), nil, KindPOODLETLS, nil); err == nil || res != ResultError {
 		t.Fatalf("expected (error, err) for nil profile, got (%s, %v)", res, err)
