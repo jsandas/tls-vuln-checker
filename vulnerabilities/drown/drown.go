@@ -93,6 +93,20 @@ func (d *DROWN) Check(host, port string) error {
 func (d *DROWN) CheckContext(ctx context.Context, host, port string) error {
 	d.reset()
 
+	if host == "" || port == "" {
+		d.Vulnerable = result.Error
+		d.Signal = SignalNone
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		d.Vulnerable = result.Error
+		d.Signal = SignalNone
+
+		return err
+	}
+
 	profile, err := d.profileBuilder()(ctx, host, port)
 	if err != nil {
 		d.Vulnerable = result.Error

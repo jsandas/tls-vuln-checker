@@ -416,10 +416,25 @@ func TestCheckCCS(t *testing.T) {
 		t.Parallel()
 
 		buildErr := errors.New("profile failed")
+		builderCalled := false
 		r := CCSInjection{
 			ProfileBuilder: func(context.Context, string, string) (*tlsprofile.Profile, error) {
+				builderCalled = true
+
 				return nil, buildErr
 			},
+		}
+
+		if err := r.CheckContext(context.Background(), "", "443"); err == nil || r.Vulnerable != result.Error || builderCalled {
+			t.Fatalf("expected empty host error without calling builder, got err=%v status=%s called=%v", err, r.Vulnerable, builderCalled)
+		}
+		if err := r.CheckContext(context.Background(), "example.com", ""); err == nil || r.Vulnerable != result.Error || builderCalled {
+			t.Fatalf("expected empty port error without calling builder, got err=%v status=%s called=%v", err, r.Vulnerable, builderCalled)
+		}
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := r.CheckContext(canceledCtx, "example.com", "443"); !errors.Is(err, context.Canceled) || r.Vulnerable != result.Error || builderCalled {
+			t.Fatalf("expected canceled error without calling builder, got err=%v status=%s called=%v", err, r.Vulnerable, builderCalled)
 		}
 
 		if err := r.CheckContext(context.Background(), "example.com", "443"); !errors.Is(err, buildErr) {

@@ -131,6 +131,18 @@ func (h *Heartbleed) Check(host string, port string) error {
 func (h *Heartbleed) CheckContext(ctx context.Context, host string, port string) error {
 	h.reset()
 
+	if host == "" || port == "" {
+		h.Vulnerable = result.Error
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		h.Vulnerable = result.Error
+
+		return err
+	}
+
 	profile, err := h.profileBuilderFunc()(ctx, host, port)
 	if err != nil {
 		h.Vulnerable = result.Error

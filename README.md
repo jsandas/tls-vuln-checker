@@ -136,7 +136,7 @@ Every check struct provides:
 - `Status() string` (returns `Vulnerable`)
 - `ProfileBuilder tlsprofile.BuilderFunc`, `DialContext result.DialFunc`, `StartTLS result.StartTLSFunc` (omitted only on `opossum`), and `Timeout time.Duration` (all tagged `` `json:"-"` ``)
 
-> **Note on `opossum`:** `opossum.CheckWithProfile` requires a TLS-capable `*tlsprofile.Profile`. For plaintext HTTP endpoints (such as port 80), call `opossum.CheckContext` directly.
+> **Note on `opossum`:** `opossum.CheckWithProfile` requires a TLS-capable `*tlsprofile.Profile`. For plaintext HTTP endpoints (such as port 80), call `opossum.CheckContext` directly with `ProfileBuilder` left unset (`nil`), since setting `ProfileBuilder` causes `CheckContext` to attempt TLS profiling first.
 
 Check-specific extras and exported constants:
 

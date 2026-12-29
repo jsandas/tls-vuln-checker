@@ -72,29 +72,29 @@ func TestCheckWithProfileLegacyAndDHECBCSuites(t *testing.T) {
 func TestCheckContextPropagatesContext(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	type ctxKey struct{}
+	ctx := context.WithValue(context.Background(), ctxKey{}, "marker")
 
-	var gotErr error
+	var gotVal any
 	check := POODLESSL{
 		ProfileBuilder: func(passedCtx context.Context, _, _ string) (*tlsprofile.Profile, error) {
-			gotErr = passedCtx.Err()
+			gotVal = passedCtx.Value(ctxKey{})
 
 			return &tlsprofile.Profile{}, nil
 		},
 	}
 
 	err := check.CheckContext(ctx, "example.com", "443")
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if check.Status() != result.Error {
-		t.Fatalf("expected status=%s, got %s", result.Error, check.Status())
+	if check.Status() != result.NotVulnerable {
+		t.Fatalf("expected status=%s, got %s", result.NotVulnerable, check.Status())
 	}
 
-	if !errors.Is(gotErr, context.Canceled) {
-		t.Fatalf("expected canceled context to be propagated, got %v", gotErr)
+	if gotVal != "marker" {
+		t.Fatalf("expected context value to be propagated, got %v", gotVal)
 	}
 }
 
@@ -191,5 +191,23 @@ func TestCheckWithProfileNilAndCanceledAndTransport(t *testing.T) {
 	}
 	if err := transport.Check("example.com", "443"); !called.Load() || !errors.Is(err, dialErr) || transport.Status() != result.Error {
 		t.Fatalf("expected custom dial error, got called=%v err=%v status=%s", called.Load(), err, transport.Status())
+	}
+
+	builderCalled := false
+	guarded := POODLESSL{
+		ProfileBuilder: func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			builderCalled = true
+
+			return nil, errors.New("should not run")
+		},
+	}
+	if err := guarded.CheckContext(context.Background(), "", "443"); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty host error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(context.Background(), "example.com", ""); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty port error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected canceled error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
 	}
 }

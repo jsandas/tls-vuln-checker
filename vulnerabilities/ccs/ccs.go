@@ -115,6 +115,18 @@ func (ccs *CCSInjection) Check(host string, port string) error {
 func (ccs *CCSInjection) CheckContext(ctx context.Context, host string, port string) error {
 	ccs.reset()
 
+	if host == "" || port == "" {
+		ccs.Vulnerable = result.Error
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		ccs.Vulnerable = result.Error
+
+		return err
+	}
+
 	profile, err := ccs.profileBuilderFunc()(ctx, host, port)
 	if err != nil {
 		ccs.Vulnerable = result.Error

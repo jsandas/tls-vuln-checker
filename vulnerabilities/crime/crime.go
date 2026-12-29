@@ -72,6 +72,18 @@ func (c *CRIME) Check(host, port string) error {
 func (c *CRIME) CheckContext(ctx context.Context, host, port string) error {
 	c.reset()
 
+	if host == "" || port == "" {
+		c.Vulnerable = result.Error
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		c.Vulnerable = result.Error
+
+		return err
+	}
+
 	profile, err := c.profileBuilder()(ctx, host, port)
 	if err != nil {
 		c.Vulnerable = result.Error

@@ -72,6 +72,18 @@ func (b *BEAST) Check(host, port string) error {
 func (b *BEAST) CheckContext(ctx context.Context, host, port string) error {
 	b.reset()
 
+	if host == "" || port == "" {
+		b.Vulnerable = result.Error
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		b.Vulnerable = result.Error
+
+		return err
+	}
+
 	profile, err := b.profileBuilder()(ctx, host, port)
 	if err != nil {
 		b.Vulnerable = result.Error

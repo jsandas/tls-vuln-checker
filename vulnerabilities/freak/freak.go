@@ -81,6 +81,18 @@ func (f *FREAK) Check(host, port string) error {
 func (f *FREAK) CheckContext(ctx context.Context, host, port string) error {
 	f.reset()
 
+	if host == "" || port == "" {
+		f.Vulnerable = result.Error
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		f.Vulnerable = result.Error
+
+		return err
+	}
+
 	profile, err := f.profileBuilder()(ctx, host, port)
 	if err != nil {
 		f.Vulnerable = result.Error

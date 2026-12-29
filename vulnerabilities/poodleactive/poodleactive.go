@@ -145,6 +145,10 @@ func RunCheck(
 	buildProfile ProfileBuilderFunc,
 	probeVariant VariantProbeFunc,
 ) (string, error) {
+	if host == "" || port == "" {
+		return ResultError, errors.New("host and port are required")
+	}
+
 	if err := ctx.Err(); err != nil {
 		return ResultError, err
 	}

@@ -251,6 +251,18 @@ func (w *DebianWeakKey) Check(host, port string) error {
 func (w *DebianWeakKey) CheckContext(ctx context.Context, host, port string) error {
 	w.reset()
 
+	if host == "" || port == "" {
+		w.fail()
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		w.fail()
+
+		return err
+	}
+
 	if w.ProfileBuilder != nil {
 		profile, err := w.ProfileBuilder(ctx, host, port)
 		if err != nil {
@@ -260,12 +272,6 @@ func (w *DebianWeakKey) CheckContext(ctx context.Context, host, port string) err
 		}
 
 		return w.CheckWithProfile(ctx, profile)
-	}
-
-	if host == "" || port == "" {
-		w.fail()
-
-		return errors.New("host and port are required")
 	}
 
 	cert, err := w.fetchLeafCertificate(ctx, host, port)

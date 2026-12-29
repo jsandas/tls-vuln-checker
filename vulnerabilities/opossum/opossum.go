@@ -93,6 +93,8 @@ func (o *Opossum) Check(host, port string) error {
 }
 
 // CheckContext executes the Opossum check using ctx for cancellation and deadlines.
+// For plaintext HTTP endpoints (such as port 80), leave ProfileBuilder nil; setting
+// ProfileBuilder causes CheckContext to attempt TLS profiling before probing.
 func (o *Opossum) CheckContext(ctx context.Context, host, port string) error {
 	o.reset()
 
@@ -127,7 +129,7 @@ func (o *Opossum) CheckContext(ctx context.Context, host, port string) error {
 
 // CheckWithProfile validates profile and runs the Opossum probe against profile.Host and profile.Port.
 // Note: plaintext HTTP endpoints (such as port 80) cannot produce a TLS profile and should call
-// CheckContext directly.
+// CheckContext directly with ProfileBuilder left nil.
 func (o *Opossum) CheckWithProfile(ctx context.Context, profile *tlsprofile.Profile) error {
 	o.reset()
 

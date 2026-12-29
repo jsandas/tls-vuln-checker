@@ -592,6 +592,25 @@ func TestJSONTagCanceledAndTimeoutWiring(t *testing.T) {
 		t.Fatalf("expected deadline near %v, got has=%v remaining=%v", want, hasDeadline, remaining)
 	}
 
+	// Upfront host/port and canceled ctx validation runs before ProfileBuilder.
+	builderCalled := false
+	guarded := Heartbleed{
+		ProfileBuilder: func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			builderCalled = true
+
+			return nil, errors.New("should not run")
+		},
+	}
+	if err := guarded.CheckContext(context.Background(), "", "443"); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty host error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(context.Background(), "example.com", ""); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty port error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected canceled error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+
 	fallback := Heartbleed{Timeout: 50 * time.Millisecond}
 	if fallback.profileBuilderFunc() == nil {
 		t.Fatal("expected non-nil fallback profile builder")

@@ -96,6 +96,18 @@ func (r *RC4) Check(host, port string) error {
 func (r *RC4) CheckContext(ctx context.Context, host, port string) error {
 	r.reset()
 
+	if host == "" || port == "" {
+		r.Vulnerable = result.Error
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		r.Vulnerable = result.Error
+
+		return err
+	}
+
 	profile, err := r.profileBuilder()(ctx, host, port)
 	if err != nil {
 		r.Vulnerable = result.Error

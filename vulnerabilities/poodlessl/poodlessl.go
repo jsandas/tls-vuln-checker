@@ -70,6 +70,18 @@ func (p *POODLESSL) Check(host, port string) error {
 func (p *POODLESSL) CheckContext(ctx context.Context, host, port string) error {
 	p.reset()
 
+	if host == "" || port == "" {
+		p.Vulnerable = result.Error
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		p.Vulnerable = result.Error
+
+		return err
+	}
+
 	profile, err := p.profileBuilder()(ctx, host, port)
 	if err != nil {
 		p.Vulnerable = result.Error

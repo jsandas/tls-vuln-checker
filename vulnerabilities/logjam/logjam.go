@@ -98,6 +98,20 @@ func (l *LOGJAM) Check(host, port string) error {
 func (l *LOGJAM) CheckContext(ctx context.Context, host, port string) error {
 	l.reset()
 
+	if host == "" || port == "" {
+		l.Vulnerable = result.Error
+		l.Signal = SignalNone
+
+		return errors.New("host and port are required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		l.Vulnerable = result.Error
+		l.Signal = SignalNone
+
+		return err
+	}
+
 	profile, err := l.profileBuilder()(ctx, host, port)
 	if err != nil {
 		l.Vulnerable = result.Error

@@ -599,6 +599,9 @@ func TestCheckConsistencyAndProfileBehavior(t *testing.T) {
 	if err := tb.CheckWithProfile(context.Background(), nil); err == nil || tb.Status() != result.Error {
 		t.Fatalf("expected error for nil profile, got err=%v status=%s", err, tb.Status())
 	}
+	if err := tb.CheckWithProfile(context.Background(), &tlsprofile.Profile{Port: "443"}); err == nil || tb.Status() != result.Error {
+		t.Fatalf("expected error for empty host profile, got err=%v status=%s", err, tb.Status())
+	}
 	if err := tb.CheckWithProfile(context.Background(), &tlsprofile.Profile{Host: "example.com"}); err == nil || tb.Status() != result.Error {
 		t.Fatalf("expected error for empty port profile, got err=%v status=%s", err, tb.Status())
 	}

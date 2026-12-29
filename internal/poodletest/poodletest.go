@@ -10,6 +10,7 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodleactive"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
@@ -304,6 +305,66 @@ func RunTransportSuite(
 		}
 		if !errors.Is(err, dialErr) {
 			t.Fatalf("expected %v, got %v", dialErr, err)
+		}
+		if check.Status() != result.Error {
+			t.Fatalf("expected status=%s, got %s", result.Error, check.Status())
+		}
+	})
+
+	t.Run("wires_starttls_into_fallback_prober", func(t *testing.T) {
+		t.Parallel()
+
+		startTLSErr := errors.New("custom starttls error")
+		var startTLSCalled atomic.Bool
+		check := newChecker(
+			func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{}, nil
+			},
+			func(context.Context, net.Conn, string) error {
+				startTLSCalled.Store(true)
+
+				return startTLSErr
+			},
+			2*time.Second,
+			nil,
+		)
+
+		err := check.CheckWithProfile(context.Background(), CBCProfile())
+		if !startTLSCalled.Load() {
+			t.Fatal("expected custom StartTLS to be used by fallback Prober")
+		}
+		if !errors.Is(err, startTLSErr) {
+			t.Fatalf("expected %v, got %v", startTLSErr, err)
+		}
+		if check.Status() != result.Error {
+			t.Fatalf("expected status=%s, got %s", result.Error, check.Status())
+		}
+	})
+
+	t.Run("wires_starttls_into_fallback_profiler", func(t *testing.T) {
+		t.Parallel()
+
+		startTLSErr := errors.New("custom profiler starttls error")
+		var startTLSCalled atomic.Bool
+		check := newChecker(
+			func(context.Context, string, string) (net.Conn, error) {
+				return &testutil.StubConn{}, nil
+			},
+			func(context.Context, net.Conn, string) error {
+				startTLSCalled.Store(true)
+
+				return startTLSErr
+			},
+			2*time.Second,
+			nil,
+		)
+
+		err := check.CheckContext(context.Background(), "example.com", "443")
+		if !startTLSCalled.Load() {
+			t.Fatal("expected custom StartTLS to be used by fallback Profiler")
+		}
+		if !errors.Is(err, startTLSErr) {
+			t.Fatalf("expected %v, got %v", startTLSErr, err)
 		}
 		if check.Status() != result.Error {
 			t.Fatalf("expected status=%s, got %s", result.Error, check.Status())

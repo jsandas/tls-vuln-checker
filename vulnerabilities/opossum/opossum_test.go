@@ -600,6 +600,12 @@ func TestCheckConsistencyAndProfileBehavior(t *testing.T) {
 	if err := op.CheckWithProfile(context.Background(), nil); err == nil || op.Status() != result.Error || op.Signal != SignalNone {
 		t.Fatalf("expected error for nil profile, got err=%v state=%+v", err, op)
 	}
+	if err := op.CheckWithProfile(context.Background(), &tlsprofile.Profile{Port: "443"}); err == nil || op.Status() != result.Error || op.Signal != SignalNone {
+		t.Fatalf("expected error for empty host profile, got err=%v state=%+v", err, op)
+	}
+	if err := op.CheckWithProfile(context.Background(), &tlsprofile.Profile{Host: "example.com"}); err == nil || op.Status() != result.Error || op.Signal != SignalNone {
+		t.Fatalf("expected error for empty port profile, got err=%v state=%+v", err, op)
+	}
 
 	// ProfileBuilder delegates to CheckWithProfile without recursion and respects Timeout.
 	dialErr := errors.New("dial boom")

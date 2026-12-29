@@ -710,6 +710,12 @@ func TestCheckConsistencyAndProfileBehavior(t *testing.T) {
 	if err := r.CheckWithProfile(context.Background(), nil); err == nil || r.Status() != result.Error {
 		t.Fatalf("expected error for nil profile, got err=%v status=%s", err, r.Status())
 	}
+	if err := r.CheckWithProfile(context.Background(), &tlsprofile.Profile{Port: "443"}); err == nil || r.Status() != result.Error {
+		t.Fatalf("expected error for empty host profile, got err=%v status=%s", err, r.Status())
+	}
+	if err := r.CheckWithProfile(context.Background(), &tlsprofile.Profile{Host: "example.com"}); err == nil || r.Status() != result.Error {
+		t.Fatalf("expected error for empty port profile, got err=%v status=%s", err, r.Status())
+	}
 
 	// TLS 1.3-only profile short-circuits.
 	probeCalled := false

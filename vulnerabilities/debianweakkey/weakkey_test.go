@@ -717,4 +717,24 @@ func TestCheckAppliesConfiguredTimeout(t *testing.T) {
 	if !hasDeadline || remaining <= 0 || remaining > want+100*time.Millisecond {
 		t.Fatalf("expected deadline near %v, got has=%v remaining=%v", want, hasDeadline, remaining)
 	}
+
+	builderCalled := false
+	guarded := DebianWeakKey{
+		ProfileBuilder: func(context.Context, string, string) (*tlsprofile.Profile, error) {
+			builderCalled = true
+
+			return nil, errors.New("should not run")
+		},
+	}
+	if err := guarded.CheckContext(context.Background(), "", "443"); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty host error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	if err := guarded.CheckContext(context.Background(), "example.com", ""); err == nil || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected empty port error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := guarded.CheckContext(ctx, "example.com", "443"); !errors.Is(err, context.Canceled) || guarded.Status() != result.Error || builderCalled {
+		t.Fatalf("expected canceled error without calling builder, got err=%v status=%s called=%v", err, guarded.Status(), builderCalled)
+	}
 }
