@@ -46,6 +46,8 @@ Checks whether the target negotiates any RC4-based TLS cipher suite (including e
 
 Checks for the protocol/cipher support condition associated with BEAST risk: SSL 3.0 or TLS 1.0 enabled with at least one CBC-mode cipher suite.
 
+NOTE: Primarily a vulnerable-client risk. It requires a vulnerable client and a connection using SSLv3/TLS 1.0 with CBC; server-side mitigation is disabling SSLv3/TLS 1.0 and CBC suites.
+
 ### DROWN (Risk Signal) (CVE-2016-0800)
 
 Checks for DROWN exposure by testing SSLv2 support.
@@ -61,6 +63,8 @@ Checks for the SSL POODLE risk condition: SSLv3 support with at least one CBC-mo
 ### CRIME (CVE-2012-4929)
 
 Checks for TLS-level compression support by offering DEFLATE and LZS ahead of Null across both modern AEAD and legacy cipher suites.
+
+NOTE: Primarily a browser/client exploitation risk. Both peers must negotiate TLS compression, and the attacker must also control or induce secret-containing traffic; server-side mitigation is disabling TLS compression.
 
 ### FREAK (Risk Signal) (CVE-2015-0204)
 
