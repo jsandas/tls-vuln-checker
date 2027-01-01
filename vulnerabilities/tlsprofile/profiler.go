@@ -22,6 +22,7 @@ import (
 const (
 	defaultProbeTimeout = 5 * time.Second
 	maxConcurrentProbes = 6
+	maxCiphersPerProbe  = 64
 )
 
 // BuilderFunc builds a TLS capability profile for a target endpoint.
@@ -209,7 +210,7 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 		ftls.VersionTLS13,
 	}
 
-	anyProtocolResponse, goSupportedVersions, representativeErr := p.probeVersions(ctx, timeout, host, port, versions, profile)
+	anyProtocolResponse, goSupportedVersions, rawSupportedVersions, representativeErr := p.probeVersions(ctx, timeout, host, port, versions, profile)
 	if len(profile.SupportedVersions) == 0 && !anyProtocolResponse {
 		if representativeErr == nil {
 			representativeErr = errors.New("no TLS response received")
@@ -220,7 +221,7 @@ func (p *Profiler) Build(ctx context.Context, host, port string) (*Profile, erro
 
 	slices.Sort(profile.SupportedVersions)
 
-	if err := p.probeCiphers(ctx, timeout, host, port, goSupportedVersions, profile); err != nil {
+	if err := p.probeCiphers(ctx, timeout, host, port, goSupportedVersions, rawSupportedVersions, profile); err != nil {
 		return nil, err
 	}
 
@@ -240,16 +241,17 @@ func (p *Profiler) probeVersions(
 	host, port string,
 	versions []uint16,
 	profile *Profile,
-) (bool, map[uint16]bool, error) {
+) (bool, map[uint16]bool, map[uint16]bool, error) {
 	var (
-		mu                  sync.Mutex
-		wg                  sync.WaitGroup
-		sem                 = make(chan struct{}, maxConcurrentProbes)
-		anyProtocolResponse bool
-		goSupportedVersions = make(map[uint16]bool)
-		representativeErr   error
-		bestCertVersion     uint16
-		bestCertFromGo      bool
+		mu                   sync.Mutex
+		wg                   sync.WaitGroup
+		sem                  = make(chan struct{}, maxConcurrentProbes)
+		anyProtocolResponse  bool
+		goSupportedVersions  = make(map[uint16]bool)
+		rawSupportedVersions = make(map[uint16]bool)
+		representativeErr    error
+		bestCertVersion      uint16
+		bestCertFromGo       bool
 	)
 
 	recordError := func(version uint16, source string, err error) {
@@ -266,16 +268,24 @@ func (p *Profiler) probeVersions(
 		}
 	}
 
-	recordVersion := func(version uint16, fromGo bool, dhBits int, sslv2Ciphers []uint32, certs []*x509.Certificate) {
+	recordVersion := func(version uint16, fromGo bool, cipher uint16, dhBits int, sslv2Ciphers []uint32, certs []*x509.Certificate) {
 		mu.Lock()
 		defer mu.Unlock()
 
 		anyProtocolResponse = true
 		if fromGo {
 			goSupportedVersions[version] = true
+		} else {
+			rawSupportedVersions[version] = true
 		}
 		if !slices.Contains(profile.SupportedVersions, version) {
 			profile.SupportedVersions = append(profile.SupportedVersions, version)
+		}
+
+		if cipher != 0 && version != ftls.VersionSSL20 && version <= ftls.VersionTLS12 {
+			if !slices.Contains(profile.SupportedCipherSuites[version], cipher) {
+				profile.SupportedCipherSuites[version] = append(profile.SupportedCipherSuites[version], cipher)
+			}
 		}
 
 		if dhBits > 0 {
@@ -309,13 +319,13 @@ func (p *Profiler) probeVersions(
 				}
 				defer releaseSem(sem)
 
-				supported, certs, err := p.probeVersion(ctx, timeout, host, port, ver)
+				supported, cipher, certs, err := p.probeVersion(ctx, timeout, host, port, ver)
 				if err != nil {
 					recordError(ver, "go-tls", err)
 				}
 
 				if supported {
-					recordVersion(ver, true, 0, nil, certs)
+					recordVersion(ver, true, cipher, 0, nil, certs)
 				}
 			}(version)
 		}
@@ -331,7 +341,7 @@ func (p *Profiler) probeVersions(
 			}
 			defer releaseSem(sem)
 
-			supported, dhBits, sslv2Ciphers, leafCert, err := p.probeVersionRaw(ctx, timeout, host, port, ver)
+			supported, cipher, dhBits, sslv2Ciphers, leafCert, err := p.probeVersionRaw(ctx, timeout, host, port, ver)
 			if err != nil {
 				recordError(ver, "raw", err)
 			}
@@ -341,14 +351,14 @@ func (p *Profiler) probeVersions(
 				if leafCert != nil {
 					certs = []*x509.Certificate{leafCert}
 				}
-				recordVersion(ver, false, dhBits, sslv2Ciphers, certs)
+				recordVersion(ver, false, cipher, dhBits, sslv2Ciphers, certs)
 			}
 		}(version)
 	}
 
 	wg.Wait()
 
-	return anyProtocolResponse, goSupportedVersions, representativeErr
+	return anyProtocolResponse, goSupportedVersions, rawSupportedVersions, representativeErr
 }
 
 func (p *Profiler) probeCiphers(
@@ -356,38 +366,29 @@ func (p *Profiler) probeCiphers(
 	timeout time.Duration,
 	host, port string,
 	goSupportedVersions map[uint16]bool,
+	rawSupportedVersions map[uint16]bool,
 	profile *Profile,
 ) error {
-	type cipherJob struct {
+	type cipherGroupJob struct {
 		version uint16
-		suite   uint16
-		useRaw  bool
+		suites  []uint16
 	}
 
-	var jobs []cipherJob
+	var jobs []cipherGroupJob
 	for _, version := range profile.SupportedVersions {
 		if version == ftls.VersionSSL20 || version > ftls.VersionTLS12 {
 			continue
 		}
 
-		goSuites := cipherSuitesForVersion(version)
-		if goSupportedVersions[version] {
-			for _, suite := range goSuites {
-				jobs = append(jobs, cipherJob{version: version, suite: suite, useRaw: false})
-			}
-		}
-
-		for _, suite := range simulatorCipherSuitesForVersion(version) {
-			if goSupportedVersions[version] && slices.Contains(goSuites, suite) && !isDHESuite(suite) {
-				continue
-			}
-
-			jobs = append(jobs, cipherJob{version: version, suite: suite, useRaw: true})
+		groups := groupCipherCandidates(candidateCipherSuitesForVersion(version), profile.SupportedCipherSuites[version])
+		for _, group := range groups {
+			jobs = append(jobs, cipherGroupJob{version: version, suites: group})
 		}
 	}
 
-	if len(jobs) == 0 {
-		return nil
+	rawResponded := make(map[uint16]bool, len(rawSupportedVersions))
+	for ver, ok := range rawSupportedVersions {
+		rawResponded[ver] = ok
 	}
 
 	var (
@@ -398,6 +399,32 @@ func (p *Profiler) probeCiphers(
 		stopped bool
 	)
 
+	recordSuites := func(version uint16, suites []uint16, dhBits int) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		for _, suite := range suites {
+			if !slices.Contains(profile.SupportedCipherSuites[version], suite) {
+				profile.SupportedCipherSuites[version] = append(profile.SupportedCipherSuites[version], suite)
+			}
+		}
+		if dhBits > 0 {
+			recordMinDHBits(profile.DHGroupBits, version, dhBits)
+		}
+	}
+
+	recordCtxErr := func(err error) {
+		if err == nil {
+			return
+		}
+
+		mu.Lock()
+		if ctxErr == nil {
+			ctxErr = err
+		}
+		mu.Unlock()
+	}
+
 	for _, job := range jobs {
 		if err := ctx.Err(); err != nil {
 			ctxErr = err
@@ -407,53 +434,85 @@ func (p *Profiler) probeCiphers(
 		}
 
 		wg.Add(1)
-		go func(j cipherJob) {
+		go func(j cipherGroupJob) {
 			defer wg.Done()
 
 			if !acquireSem(ctx, sem) {
-				mu.Lock()
-				if ctxErr == nil {
-					ctxErr = ctx.Err()
-				}
-				mu.Unlock()
+				recordCtxErr(ctx.Err())
 
 				return
 			}
 			defer releaseSem(sem)
 
-			var (
-				supported bool
-				dhBits    int
-				err       error
-			)
-
-			if j.useRaw {
-				supported, dhBits, err = p.probeCipherSuiteRaw(ctx, timeout, host, port, j.version, j.suite)
-			} else {
-				supported, err = p.probeCipherSuite(ctx, timeout, host, port, j.version, j.suite)
+			discovered, dhBits, responded, err := p.probeCipherGroupRaw(ctx, timeout, host, port, j.version, j.suites)
+			if responded {
+				mu.Lock()
+				rawResponded[j.version] = true
+				mu.Unlock()
 			}
-
+			if len(discovered) > 0 {
+				recordSuites(j.version, discovered, dhBits)
+			}
 			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					mu.Lock()
-					if ctxErr == nil {
-						ctxErr = err
-					}
-					mu.Unlock()
+				if parentErr := ctx.Err(); parentErr != nil {
+					recordCtxErr(parentErr)
 				}
+			}
+		}(job)
+	}
+
+	wg.Wait()
+
+	if stopped || ctxErr != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		return ctxErr
+	}
+
+	var goJobs []cipherGroupJob
+	for _, version := range profile.SupportedVersions {
+		if version < ftls.VersionTLS10 || version > ftls.VersionTLS12 {
+			continue
+		}
+		if !goSupportedVersions[version] || rawResponded[version] {
+			continue
+		}
+
+		groups := groupCipherCandidates(cipherSuitesForVersion(version), profile.SupportedCipherSuites[version])
+		for _, group := range groups {
+			goJobs = append(goJobs, cipherGroupJob{version: version, suites: group})
+		}
+	}
+
+	for _, job := range goJobs {
+		if err := ctx.Err(); err != nil {
+			ctxErr = err
+			stopped = true
+
+			break
+		}
+
+		wg.Add(1)
+		go func(j cipherGroupJob) {
+			defer wg.Done()
+
+			if !acquireSem(ctx, sem) {
+				recordCtxErr(ctx.Err())
 
 				return
 			}
+			defer releaseSem(sem)
 
-			if supported {
-				mu.Lock()
-				if !slices.Contains(profile.SupportedCipherSuites[j.version], j.suite) {
-					profile.SupportedCipherSuites[j.version] = append(profile.SupportedCipherSuites[j.version], j.suite)
+			discovered, err := p.probeCipherGroupGo(ctx, timeout, host, port, j.version, j.suites)
+			if len(discovered) > 0 {
+				recordSuites(j.version, discovered, 0)
+			}
+			if err != nil {
+				if parentErr := ctx.Err(); parentErr != nil {
+					recordCtxErr(parentErr)
 				}
-				if dhBits > 0 {
-					recordMinDHBits(profile.DHGroupBits, j.version, dhBits)
-				}
-				mu.Unlock()
 			}
 		}(job)
 	}
@@ -473,6 +532,70 @@ func (p *Profiler) probeCiphers(
 	}
 
 	return nil
+}
+
+func candidateCipherSuitesForVersion(version uint16) []uint16 {
+	if version == ftls.VersionSSL20 || version > ftls.VersionTLS12 {
+		return nil
+	}
+
+	goSuites := cipherSuitesForVersion(version)
+	simSuites := simulatorCipherSuitesForVersion(version)
+	seen := make(map[uint16]struct{}, len(goSuites)+len(simSuites))
+	candidates := make([]uint16, 0, len(goSuites)+len(simSuites))
+
+	for _, suite := range goSuites {
+		if _, ok := seen[suite]; ok {
+			continue
+		}
+		seen[suite] = struct{}{}
+		candidates = append(candidates, suite)
+	}
+
+	for _, suite := range simSuites {
+		if _, ok := seen[suite]; ok {
+			continue
+		}
+		seen[suite] = struct{}{}
+		candidates = append(candidates, suite)
+	}
+
+	return candidates
+}
+
+func groupCipherCandidates(candidates, exclude []uint16) [][]uint16 {
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	filtered := make([]uint16, 0, len(candidates))
+	for _, suite := range candidates {
+		if slices.Contains(exclude, suite) {
+			continue
+		}
+		filtered = append(filtered, suite)
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+
+	grouped := ftls.GroupCiphersByAuth(filtered)
+	auths := make([]ftls.CipherAuth, 0, len(grouped))
+	for auth := range grouped {
+		auths = append(auths, auth)
+	}
+	slices.Sort(auths)
+
+	var batches [][]uint16
+	for _, auth := range auths {
+		suites := grouped[auth]
+		for start := 0; start < len(suites); start += maxCiphersPerProbe {
+			end := min(start+maxCiphersPerProbe, len(suites))
+			batches = append(batches, append([]uint16(nil), suites[start:end]...))
+		}
+	}
+
+	return batches
 }
 
 func (p *Profiler) probeCompressions(
@@ -515,9 +638,9 @@ func (p *Profiler) probeCompressions(
 
 			if err != nil {
 				mergeVersionError(profile.CompressionProbeErrors, ver, "raw", err)
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				if parentErr := ctx.Err(); parentErr != nil {
 					if ctxErr == nil {
-						ctxErr = err
+						ctxErr = parentErr
 					}
 				}
 
@@ -570,7 +693,7 @@ func (p *Profiler) probeVersion(
 	timeout time.Duration,
 	host, port string,
 	version uint16,
-) (bool, []*x509.Certificate, error) {
+) (bool, uint16, []*x509.Certificate, error) {
 	cfg := &tls.Config{
 		//gosec:disable G402 -- InsecureSkipVerify is intentionally used in this project
 		InsecureSkipVerify: true,
@@ -583,40 +706,73 @@ func (p *Profiler) probeVersion(
 		cfg.CipherSuites = cipherSuitesForVersion(version)
 	}
 
-	certs, err := p.handshake(ctx, timeout, host, port, cfg)
+	state, err := p.handshakeState(ctx, timeout, host, port, cfg)
 	if err != nil {
-		return false, nil, err
+		return false, 0, nil, err
 	}
 
-	return true, certs, nil
+	var certs []*x509.Certificate
+	if len(state.PeerCertificates) > 0 {
+		certs = append([]*x509.Certificate(nil), state.PeerCertificates...)
+	}
+
+	return true, state.CipherSuite, certs, nil
 }
 
-func (p *Profiler) probeCipherSuite(
+func (p *Profiler) probeCipherGroupGo(
 	ctx context.Context,
 	timeout time.Duration,
 	host, port string,
 	version uint16,
-	suite uint16,
-) (bool, error) {
-	cfg := &tls.Config{
-		//gosec:disable G402 -- InsecureSkipVerify is intentionally used in this project
-		InsecureSkipVerify: true,
-		MinVersion:         version,
-		MaxVersion:         version,
-		ServerName:         tlsutil.ServerNameFromHost(host),
-		CipherSuites:       []uint16{suite},
+	candidates []uint16,
+) ([]uint16, error) {
+	if len(candidates) == 0 {
+		return nil, nil
 	}
 
-	_, err := p.handshake(ctx, timeout, host, port, cfg)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, ctxErr
+	remaining := append([]uint16(nil), candidates...)
+	var discovered []uint16
+
+	for len(remaining) > 0 {
+		if parentErr := ctx.Err(); parentErr != nil {
+			return discovered, parentErr
 		}
 
-		return false, nil
+		cfg := &tls.Config{
+			//gosec:disable G402 -- InsecureSkipVerify is intentionally used in this project
+			InsecureSkipVerify: true,
+			MinVersion:         version,
+			MaxVersion:         version,
+			ServerName:         tlsutil.ServerNameFromHost(host),
+			CipherSuites:       remaining,
+		}
+
+		state, err := p.handshakeState(ctx, timeout, host, port, cfg)
+		if err != nil {
+			if parentErr := ctx.Err(); parentErr != nil {
+				return discovered, parentErr
+			}
+
+			break
+		}
+
+		if state.Version != version || state.CipherSuite == 0 {
+			break
+		}
+
+		if !slices.Contains(discovered, state.CipherSuite) {
+			discovered = append(discovered, state.CipherSuite)
+		}
+
+		idx := slices.Index(remaining, state.CipherSuite)
+		if idx < 0 {
+			break
+		}
+
+		remaining = slices.Delete(remaining, idx, idx+1)
 	}
 
-	return true, nil
+	return discovered, nil
 }
 
 func (p *Profiler) probeVersionRaw(
@@ -624,60 +780,95 @@ func (p *Profiler) probeVersionRaw(
 	timeout time.Duration,
 	host, port string,
 	version uint16,
-) (bool, int, []uint32, *x509.Certificate, error) {
+) (bool, uint16, int, []uint32, *x509.Certificate, error) {
 	if version == ftls.VersionSSL20 {
 		result, err := p.rawSSLv2HandshakeFunc()(ctx, timeout, host, port)
 		if err != nil {
-			return false, 0, nil, nil, err
+			return false, 0, 0, nil, nil, err
 		}
 
 		if result == nil {
-			return false, 0, nil, nil, errors.New("raw probe returned nil sslv2 result")
+			return false, 0, 0, nil, nil, errors.New("raw probe returned nil sslv2 result")
 		}
 
-		return result.Protocol == ftls.VersionSSL20, 0, result.Ciphers, nil, nil
+		return result.Protocol == ftls.VersionSSL20, 0, 0, result.Ciphers, nil, nil
 	}
 
 	result, err := p.rawTLSHandshakeFunc()(ctx, timeout, host, port, version, nil, nil)
 	if err != nil {
-		return false, 0, nil, nil, err
+		return false, 0, 0, nil, nil, err
 	}
 
 	if result == nil {
-		return false, 0, nil, nil, errors.New("raw probe returned nil result")
+		return false, 0, 0, nil, nil, errors.New("raw probe returned nil result")
 	}
 
-	return result.Protocol == version, result.DHPrimeBits, nil, result.LeafCertificate, nil
+	return result.Protocol == version, result.Cipher, result.DHPrimeBits, nil, result.LeafCertificate, nil
 }
 
-func (p *Profiler) probeCipherSuiteRaw(
+func (p *Profiler) probeCipherGroupRaw(
 	ctx context.Context,
 	timeout time.Duration,
 	host, port string,
 	version uint16,
-	suite uint16,
-) (bool, int, error) {
-	if version == ftls.VersionSSL20 {
-		return false, 0, nil
+	candidates []uint16,
+) ([]uint16, int, bool, error) {
+	if version == ftls.VersionSSL20 || len(candidates) == 0 {
+		return nil, 0, false, nil
 	}
 
-	result, err := p.rawTLSHandshakeFunc()(ctx, timeout, host, port, version, []uint16{suite}, nil)
-	if err != nil {
-		return false, 0, err
+	remaining := append([]uint16(nil), candidates...)
+	var (
+		discovered []uint16
+		minDH      int
+		responded  bool
+	)
+
+	for len(remaining) > 0 {
+		if parentErr := ctx.Err(); parentErr != nil {
+			return discovered, minDH, responded, parentErr
+		}
+
+		result, err := p.rawTLSHandshakeFunc()(ctx, timeout, host, port, version, remaining, nil)
+		if err != nil {
+			if isProtocolResponseError(err) {
+				responded = true
+			}
+			if parentErr := ctx.Err(); parentErr != nil {
+				return discovered, minDH, responded, parentErr
+			}
+
+			break
+		}
+
+		if result == nil {
+			return discovered, minDH, responded, errors.New("raw probe returned nil result")
+		}
+
+		responded = true
+		if result.Protocol != version || result.Cipher == 0 {
+			break
+		}
+
+		if !slices.Contains(discovered, result.Cipher) {
+			discovered = append(discovered, result.Cipher)
+		}
+		if result.DHPrimeBits > 0 && (minDH == 0 || result.DHPrimeBits < minDH) {
+			minDH = result.DHPrimeBits
+		}
+
+		idx := slices.Index(remaining, result.Cipher)
+		if idx < 0 {
+			break
+		}
+
+		remaining = slices.Delete(remaining, idx, idx+1)
 	}
 
-	if result == nil {
-		return false, 0, errors.New("raw probe returned nil result")
-	}
-
-	if result.Protocol == version && result.Cipher == suite {
-		return true, result.DHPrimeBits, nil
-	}
-
-	return false, 0, nil
+	return discovered, minDH, responded, nil
 }
 
-func (p *Profiler) handshake(ctx context.Context, timeout time.Duration, host, port string, cfg *tls.Config) ([]*x509.Certificate, error) {
+func (p *Profiler) handshakeState(ctx context.Context, timeout time.Duration, host, port string, cfg *tls.Config) (tls.ConnectionState, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -685,28 +876,23 @@ func (p *Profiler) handshake(ctx context.Context, timeout time.Duration, host, p
 
 	conn, err := p.dialFunc()(probeCtx, "tcp", target)
 	if err != nil {
-		return nil, err
+		return tls.ConnectionState{}, err
 	}
 
 	if err = p.startTLSFunc()(probeCtx, conn, port); err != nil {
 		_ = conn.Close()
 
-		return nil, fmt.Errorf("starttls: %w", err)
+		return tls.ConnectionState{}, fmt.Errorf("starttls: %w", err)
 	}
 
 	tlsConn := tls.Client(conn, cfg)
 	defer tlsConn.Close()
 
 	if err = tlsConn.HandshakeContext(probeCtx); err != nil {
-		return nil, err
+		return tls.ConnectionState{}, err
 	}
 
-	state := tlsConn.ConnectionState()
-	if len(state.PeerCertificates) == 0 {
-		return nil, nil
-	}
-
-	return append([]*x509.Certificate(nil), state.PeerCertificates...), nil
+	return tlsConn.ConnectionState(), nil
 }
 
 func cipherSuitesForVersion(version uint16) []uint16 {

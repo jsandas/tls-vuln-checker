@@ -14,6 +14,7 @@ import (
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/v2/internal/dhetls"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
@@ -243,11 +244,16 @@ func (t *Ticketbleed) acquireSessionTicket(ctx context.Context, host, port strin
 	}
 
 	tlsConn := tls.Client(tap, cfg)
-	defer tlsConn.Close()
 
 	if err = tlsConn.HandshakeContext(ctx); err != nil {
+		_ = tlsConn.Close()
+		if tlsutil.IsTLSAlert(err) {
+			return t.acquireSessionTicketDHE(ctx, host, port)
+		}
+
 		return nil, err
 	}
+	defer tlsConn.Close()
 
 	if len(tap.ticket) == 0 {
 		return nil, nil
@@ -260,6 +266,46 @@ func (t *Ticketbleed) acquireSessionTicket(ctx context.Context, host, port strin
 		cipherSuite:          state.CipherSuite,
 		ticket:               append([]byte(nil), tap.ticket...),
 		extendedMasterSecret: tap.extendedMasterSecret,
+	}, nil
+}
+
+func (t *Ticketbleed) acquireSessionTicketDHE(ctx context.Context, host, port string) (*ticketParams, error) {
+	target := net.JoinHostPort(host, port)
+	conn, err := t.dialFunc()(ctx, "tcp", target)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = t.startTLSFunc()(ctx, conn, port); err != nil {
+		_ = conn.Close()
+
+		return nil, err
+	}
+
+	dheConn := dhetls.Client(conn, dhetls.Config{
+		MinVersion:           tls.VersionTLS10,
+		MaxVersion:           tls.VersionTLS12,
+		ServerName:           tlsutil.ServerNameFromHost(host),
+		CipherSuites:         dhetls.AllCipherSuites(),
+		RequestSessionTicket: true,
+		ExtendedMasterSecret: true,
+	})
+	defer dheConn.Close()
+
+	if err = dheConn.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+
+	ticket := dheConn.SessionTicket()
+	if len(ticket) == 0 {
+		return nil, nil
+	}
+
+	return &ticketParams{
+		version:              dheConn.Version(),
+		cipherSuite:          dheConn.CipherSuite(),
+		ticket:               ticket,
+		extendedMasterSecret: dheConn.ExtendedMasterSecret(),
 	}, nil
 }
 
@@ -306,6 +352,13 @@ func buildResumptionClientHello(host string, params *ticketParams, sessionID []b
 	for _, id := range allGoTLS10to12CipherSuites() {
 		if !slices.Contains(ciphers, id) {
 			ciphers = append(ciphers, id)
+		}
+	}
+	if dhetls.IsSupportedSuite(params.cipherSuite) {
+		for _, id := range dhetls.AllCipherSuites() {
+			if !slices.Contains(ciphers, id) {
+				ciphers = append(ciphers, id)
+			}
 		}
 	}
 

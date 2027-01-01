@@ -241,6 +241,12 @@ func TestIsTLSAlert(t *testing.T) {
 	if IsTLSAlert(nil) {
 		t.Fatal("expected false for nil")
 	}
+	if !IsTLSAlert(&AlertError{Level: AlertLevelFatal, Description: 40}) {
+		t.Fatal("expected true for *AlertError")
+	}
+	if !IsTLSAlert(tls.AlertError(40)) {
+		t.Fatal("expected true for tls.AlertError")
+	}
 	if !IsTLSAlert(&net.OpError{Op: "remote error", Err: errors.New("tls: handshake failure")}) {
 		t.Fatal("expected true for remote TLS alert OpError")
 	}

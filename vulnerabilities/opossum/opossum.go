@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jsandas/tls-vuln-checker/v2/internal/dhetls"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
@@ -44,6 +45,8 @@ const (
 	// SignalSTARTTLSCommandInjection indicates a pipelined command executed inside the upgraded TLS session.
 	SignalSTARTTLSCommandInjection = "starttls_command_injection"
 )
+
+var errTLSAlertFallback = errors.New("opossum: tls alert fallback to dhe")
 
 var _ result.ProfileChecker = (*Opossum)(nil)
 
@@ -192,6 +195,15 @@ type starttlsSpec struct {
 }
 
 func (o *Opossum) checkSMTP(ctx context.Context, host, port string) error {
+	err := o.checkSMTPWithMode(ctx, host, port, false)
+	if errors.Is(err, errTLSAlertFallback) {
+		return o.checkSMTPWithMode(ctx, host, port, true)
+	}
+
+	return err
+}
+
+func (o *Opossum) checkSMTPWithMode(ctx context.Context, host, port string, useDHE bool) error {
 	o.Protocol = ProtocolSMTP
 	o.Signal = SignalNone
 
@@ -240,7 +252,7 @@ func (o *Opossum) checkSMTP(ctx context.Context, host, port string) error {
 		pipelinedCmds: "STARTTLS\r\nNOOP\r\n",
 		acceptPrefix:  "220 ",
 		injectPrefix:  "250",
-	})
+	}, useDHE)
 }
 
 func readSMTPEHLO(reader *bufio.Reader) (bool, error) {
@@ -270,6 +282,15 @@ func readSMTPEHLO(reader *bufio.Reader) (bool, error) {
 }
 
 func (o *Opossum) checkSTARTTLSDesync(ctx context.Context, host, port string, spec starttlsSpec) error {
+	err := o.checkSTARTTLSDesyncWithMode(ctx, host, port, spec, false)
+	if errors.Is(err, errTLSAlertFallback) {
+		return o.checkSTARTTLSDesyncWithMode(ctx, host, port, spec, true)
+	}
+
+	return err
+}
+
+func (o *Opossum) checkSTARTTLSDesyncWithMode(ctx context.Context, host, port string, spec starttlsSpec, useDHE bool) error {
 	o.Protocol = spec.protocol
 	o.Signal = SignalNone
 
@@ -294,7 +315,7 @@ func (o *Opossum) checkSTARTTLSDesync(ctx context.Context, host, port string, sp
 		return err
 	}
 
-	return o.runSTARTTLSPipelineProbe(ctx, conn, reader, host, spec)
+	return o.runSTARTTLSPipelineProbe(ctx, conn, reader, host, spec, useDHE)
 }
 
 func (o *Opossum) runSTARTTLSPipelineProbe(
@@ -303,6 +324,7 @@ func (o *Opossum) runSTARTTLSPipelineProbe(
 	reader *bufio.Reader,
 	host string,
 	spec starttlsSpec,
+	useDHE bool,
 ) error {
 	if _, err := conn.Write([]byte(spec.pipelinedCmds)); err != nil {
 		o.Vulnerable = result.Error
@@ -329,26 +351,52 @@ func (o *Opossum) runSTARTTLSPipelineProbe(
 		return nil
 	}
 
-	tlsConn := tls.Client(&prefixedConn{Conn: conn, reader: reader}, &tls.Config{
-		//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
-		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS10,
-		ServerName:         tlsutil.ServerNameFromHost(host),
-	})
+	var tlsReader *bufio.Reader
+	if useDHE {
+		dheConn := dhetls.Client(&prefixedConn{Conn: conn, reader: reader}, dhetls.Config{
+			MinVersion:           tls.VersionTLS10,
+			MaxVersion:           tls.VersionTLS12,
+			ServerName:           tlsutil.ServerNameFromHost(host),
+			CipherSuites:         dhetls.AllCipherSuites(),
+			ExtendedMasterSecret: true,
+		})
+		if err = dheConn.HandshakeContext(ctx); err != nil {
+			o.Vulnerable = result.NotVulnerable
 
-	if err = tlsConn.HandshakeContext(ctx); err != nil {
-		o.Vulnerable = result.NotVulnerable
+			return nil
+		}
+		if err = tlsutil.ApplyDeadline(ctx, conn, postTLSReadTimeout); err != nil {
+			o.Vulnerable = result.NotVulnerable
 
-		return nil
+			return nil
+		}
+		tlsReader = bufio.NewReader(dheConn)
+	} else {
+		tlsConn := tls.Client(&prefixedConn{Conn: conn, reader: reader}, &tls.Config{
+			//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS10,
+			ServerName:         tlsutil.ServerNameFromHost(host),
+		})
+
+		if err = tlsConn.HandshakeContext(ctx); err != nil {
+			if tlsutil.IsTLSAlert(err) {
+				return errTLSAlertFallback
+			}
+			o.Vulnerable = result.NotVulnerable
+
+			return nil
+		}
+
+		if err = tlsutil.ApplyDeadline(ctx, tlsConn, postTLSReadTimeout); err != nil {
+			o.Vulnerable = result.NotVulnerable
+
+			return nil
+		}
+
+		tlsReader = bufio.NewReader(tlsConn)
 	}
 
-	if err = tlsutil.ApplyDeadline(ctx, tlsConn, postTLSReadTimeout); err != nil {
-		o.Vulnerable = result.NotVulnerable
-
-		return nil
-	}
-
-	tlsReader := bufio.NewReader(tlsConn)
 	reply, readErr := tlsReader.ReadString('\n')
 	if readErr != nil && len(reply) == 0 {
 		o.Vulnerable = result.NotVulnerable
@@ -385,54 +433,72 @@ func (o *Opossum) checkHTTPUpgrade(ctx context.Context, host, port string) error
 	o.Protocol = ProtocolHTTP
 	o.Signal = SignalNone
 
-	status, headers, upgradedConn, implicitTLS, err := o.tryHTTPUpgrade(ctx, host, port, "TLS/1.3, TLS/1.2, TLS/1.1, TLS/1.0")
-	if implicitTLS {
-		o.Vulnerable = result.NotVulnerable
-		o.Protocol = ProtocolImplicitTLS
-		o.Signal = SignalImplicitTLSOnly
-
-		return nil
-	}
-
-	if err != nil {
-		o.Vulnerable = result.Error
-
-		return err
-	}
-
-	if acceptsTLSUpgrade(status, headers) {
-		return o.verifyTLSUpgrade(ctx, host, upgradedConn)
-	}
-	if upgradedConn != nil {
-		_ = upgradedConn.Close()
-	}
-
-	// Retry once with single legacy TLS/1.0 token for older RFC 2817 servers.
-	status, headers, upgradedConn, implicitTLS, err = o.tryHTTPUpgrade(ctx, host, port, "TLS/1.0")
-	if implicitTLS {
-		o.Vulnerable = result.NotVulnerable
-		o.Protocol = ProtocolImplicitTLS
-		o.Signal = SignalImplicitTLSOnly
-
-		return nil
-	}
-
-	if err != nil {
-		o.Vulnerable = result.Error
-
-		return err
-	}
-
-	if acceptsTLSUpgrade(status, headers) {
-		return o.verifyTLSUpgrade(ctx, host, upgradedConn)
-	}
-	if upgradedConn != nil {
-		_ = upgradedConn.Close()
+	for _, tokens := range []string{"TLS/1.3, TLS/1.2, TLS/1.1, TLS/1.0", "TLS/1.0"} {
+		done, err := o.checkHTTPUpgradeToken(ctx, host, port, tokens)
+		if done || err != nil {
+			return err
+		}
 	}
 
 	o.Vulnerable = result.NotVulnerable
 
 	return nil
+}
+
+func (o *Opossum) checkHTTPUpgradeToken(ctx context.Context, host, port, upgradeTokens string) (bool, error) {
+	status, headers, upgradedConn, implicitTLS, err := o.tryHTTPUpgrade(ctx, host, port, upgradeTokens)
+	if implicitTLS {
+		o.Vulnerable = result.NotVulnerable
+		o.Protocol = ProtocolImplicitTLS
+		o.Signal = SignalImplicitTLSOnly
+
+		return true, nil
+	}
+
+	if err != nil {
+		o.Vulnerable = result.Error
+
+		return true, err
+	}
+
+	if !acceptsTLSUpgrade(status, headers) {
+		if upgradedConn != nil {
+			_ = upgradedConn.Close()
+		}
+
+		return false, nil
+	}
+
+	err = o.verifyTLSUpgrade(ctx, host, upgradedConn, false)
+	if !errors.Is(err, errTLSAlertFallback) {
+		return true, err
+	}
+
+	status, headers, upgradedConn, implicitTLS, err = o.tryHTTPUpgrade(ctx, host, port, upgradeTokens)
+	if implicitTLS {
+		o.Vulnerable = result.NotVulnerable
+		o.Protocol = ProtocolImplicitTLS
+		o.Signal = SignalImplicitTLSOnly
+
+		return true, nil
+	}
+
+	if err != nil {
+		o.Vulnerable = result.Error
+
+		return true, err
+	}
+
+	if !acceptsTLSUpgrade(status, headers) {
+		if upgradedConn != nil {
+			_ = upgradedConn.Close()
+		}
+		o.Vulnerable = result.NotVulnerable
+
+		return true, nil
+	}
+
+	return true, o.verifyTLSUpgrade(ctx, host, upgradedConn, true)
 }
 
 func (o *Opossum) tryHTTPUpgrade(
@@ -487,8 +553,29 @@ func (o *Opossum) tryHTTPUpgrade(
 	return statusCode, headers, &prefixedConn{Conn: conn, reader: reader}, false, nil
 }
 
-func (o *Opossum) verifyTLSUpgrade(ctx context.Context, host string, conn net.Conn) error {
+func (o *Opossum) verifyTLSUpgrade(ctx context.Context, host string, conn net.Conn, useDHE bool) error {
 	defer conn.Close()
+
+	if useDHE {
+		dheConn := dhetls.Client(conn, dhetls.Config{
+			MinVersion:           tls.VersionTLS10,
+			MaxVersion:           tls.VersionTLS12,
+			ServerName:           tlsutil.ServerNameFromHost(host),
+			CipherSuites:         dhetls.AllCipherSuites(),
+			ExtendedMasterSecret: true,
+		})
+		if err := dheConn.HandshakeContext(ctx); err != nil {
+			o.Vulnerable = result.NotVulnerable
+			o.Signal = SignalNone
+
+			return nil
+		}
+
+		o.Vulnerable = result.Vulnerable
+		o.Signal = SignalHTTPTLSUpgrade
+
+		return nil
+	}
 
 	tlsConn := tls.Client(conn, &tls.Config{
 		//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
@@ -498,6 +585,9 @@ func (o *Opossum) verifyTLSUpgrade(ctx context.Context, host string, conn net.Co
 	})
 
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		if tlsutil.IsTLSAlert(err) {
+			return errTLSAlertFallback
+		}
 		o.Vulnerable = result.NotVulnerable
 		o.Signal = SignalNone
 
@@ -525,9 +615,31 @@ func (o *Opossum) isImplicitTLSEndpoint(ctx context.Context, host, port string) 
 		MinVersion:         tls.VersionTLS10,
 		ServerName:         tlsutil.ServerNameFromHost(host),
 	})
-	defer tlsConn.Close()
+	err = tlsConn.HandshakeContext(probeCtx)
+	_ = tlsConn.Close()
+	if err == nil {
+		return true
+	}
 
-	return tlsConn.HandshakeContext(probeCtx) == nil
+	if !tlsutil.IsTLSAlert(err) {
+		return false
+	}
+
+	dheRaw, err := o.dialFunc()(probeCtx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return false
+	}
+
+	dheConn := dhetls.Client(dheRaw, dhetls.Config{
+		MinVersion:           tls.VersionTLS10,
+		MaxVersion:           tls.VersionTLS12,
+		ServerName:           tlsutil.ServerNameFromHost(host),
+		CipherSuites:         dhetls.AllCipherSuites(),
+		ExtendedMasterSecret: true,
+	})
+	defer dheConn.Close()
+
+	return dheConn.HandshakeContext(probeCtx) == nil
 }
 
 func buildUpgradeRequest(host, port, upgradeTokens string) string {

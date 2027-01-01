@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"hash"
 	"math"
+
+	"github.com/jsandas/tls-simulator/ftls"
 )
 
 // ProbeVector selects the cryptographic MAC/padding construction for an encrypted CBC record.
@@ -59,8 +61,27 @@ var goCBCSuiteSpecs = []cbcSuiteSpec{
 	{id: tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA, keyLen: 24, macLen: 20, blockSize: 8, is3DES: true},
 }
 
+var dheCBCSuiteSpecs = []cbcSuiteSpec{
+	{id: ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA256, keyLen: 16, macLen: 32, blockSize: 16, sha256MAC: true, tls12Only: true},
+	{id: ftls.TLS_DHE_RSA_WITH_AES_256_CBC_SHA256, keyLen: 32, macLen: 32, blockSize: 16, sha256MAC: true, tls12Only: true},
+	{id: ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA, keyLen: 16, macLen: 20, blockSize: 16},
+	{id: ftls.TLS_DHE_RSA_WITH_AES_256_CBC_SHA, keyLen: 32, macLen: 20, blockSize: 16},
+	{id: ftls.TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA, keyLen: 24, macLen: 20, blockSize: 8, is3DES: true},
+	{id: ftls.TLS_DHE_DSS_WITH_AES_128_CBC_SHA256, keyLen: 16, macLen: 32, blockSize: 16, sha256MAC: true, tls12Only: true},
+	{id: ftls.TLS_DHE_DSS_WITH_AES_256_CBC_SHA256, keyLen: 32, macLen: 32, blockSize: 16, sha256MAC: true, tls12Only: true},
+	{id: ftls.TLS_DHE_DSS_WITH_AES_128_CBC_SHA, keyLen: 16, macLen: 20, blockSize: 16},
+	{id: ftls.TLS_DHE_DSS_WITH_AES_256_CBC_SHA, keyLen: 32, macLen: 20, blockSize: 16},
+	{id: ftls.TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA, keyLen: 24, macLen: 20, blockSize: 8, is3DES: true},
+}
+
 func lookupCBCSuiteSpec(suite uint16) (cbcSuiteSpec, bool) {
 	for _, spec := range goCBCSuiteSpecs {
+		if spec.id == suite {
+			return spec, true
+		}
+	}
+
+	for _, spec := range dheCBCSuiteSpecs {
 		if spec.id == suite {
 			return spec, true
 		}
@@ -77,6 +98,23 @@ func GoSupportedCBCSuitesForVersion(version uint16) []uint16 {
 
 	suites := make([]uint16, 0, len(goCBCSuiteSpecs))
 	for _, spec := range goCBCSuiteSpecs {
+		if spec.tls12Only && version < tls.VersionTLS12 {
+			continue
+		}
+
+		suites = append(suites, spec.id)
+	}
+
+	return suites
+}
+
+func dheSupportedCBCSuitesForVersion(version uint16) []uint16 {
+	if version < tls.VersionTLS10 || version > tls.VersionTLS12 {
+		return nil
+	}
+
+	suites := make([]uint16, 0, len(dheCBCSuiteSpecs))
+	for _, spec := range dheCBCSuiteSpecs {
 		if spec.tls12Only && version < tls.VersionTLS12 {
 			continue
 		}

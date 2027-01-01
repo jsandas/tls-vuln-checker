@@ -14,6 +14,7 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/v2/internal/dhetls/dhetest"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
@@ -738,5 +739,90 @@ func TestCheckConsistencyAndProfileBehavior(t *testing.T) {
 	}
 	if err := crBuilder.Check("example.com", "443"); err != nil || !probeCalled || crBuilder.Status() != result.Vulnerable || crBuilder.RenegotiationMode != ModeSecureClientInitiated {
 		t.Fatalf("expected vulnerable via ProfileBuilder, got err=%v called=%v state=%+v", err, probeCalled, crBuilder)
+	}
+}
+
+func TestDHEOnlyRenegotiationFallback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name               string
+		disableSecureReneg bool
+		acceptReneg        bool
+		wantStatus         string
+		wantSecure         bool
+		wantMode           string
+	}{
+		{name: "secure accepted", disableSecureReneg: false, acceptReneg: true, wantStatus: result.Vulnerable, wantSecure: true, wantMode: ModeSecureClientInitiated},
+		{name: "insecure accepted", disableSecureReneg: true, acceptReneg: true, wantStatus: result.Vulnerable, wantSecure: false, wantMode: ModeInsecureClientInitiated},
+		{name: "rejected", disableSecureReneg: false, acceptReneg: false, wantStatus: result.NotVulnerable, wantSecure: true, wantMode: ModeNone},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			check := ClientInitiatedRenegotiation{
+				StartTLS: testutil.NoopStartTLS,
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					cConn, sConn := net.Pipe()
+					go func() {
+						defer sConn.Close()
+						_ = sConn.SetDeadline(time.Now().Add(3 * time.Second))
+						srvSess, err := dhetest.Handshake(sConn, dhetest.ServerConfig{
+							Version:            tls.VersionTLS12,
+							CipherSuite:        ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+							DisableSecureReneg: tc.disableSecureReneg,
+						})
+						if err != nil {
+							return
+						}
+						recType, _, body, err := tlsutil.ReadTLSRecord(sConn)
+						if err != nil {
+							return
+						}
+						if _, err = srvSess.Session.DecryptClientRecord(recType, body); err != nil {
+							return
+						}
+						if tc.acceptReneg {
+							sh := &ftls.ServerHelloMsg{
+								Vers:              ftls.VersionTLS12,
+								Random:            make([]byte, 32),
+								CipherSuite:       ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+								CompressionMethod: ftls.CompressionNone,
+							}
+							shBytes, marshalErr := sh.Marshal()
+							if marshalErr != nil {
+								return
+							}
+							rec, encErr := srvSess.Session.EncryptServerRecord(tlsRecordTypeHandshake, shBytes)
+							if encErr == nil {
+								_, _ = sConn.Write(rec)
+							}
+
+							return
+						}
+						alertRec, encErr := srvSess.Session.EncryptServerRecord(tlsRecordTypeAlert, []byte{1, 100})
+						if encErr == nil {
+							_, _ = sConn.Write(alertRec)
+						}
+					}()
+
+					return cConn, nil
+				},
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			if err := check.CheckContext(ctx, "dh2048.badssl.com", "443"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if check.Vulnerable != tc.wantStatus || check.SecureRenegotiation != tc.wantSecure || check.RenegotiationMode != tc.wantMode {
+				t.Fatalf("unexpected outcome: got (%s, %v, %s), want (%s, %v, %s)",
+					check.Vulnerable, check.SecureRenegotiation, check.RenegotiationMode,
+					tc.wantStatus, tc.wantSecure, tc.wantMode)
+			}
+		})
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/v2/internal/dhetls"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
@@ -213,16 +214,17 @@ func (c *ClientInitiatedRenegotiation) probeRenegotiation(ctx context.Context, h
 	}
 
 	tlsConn := tls.Client(tap, cfg)
-	defer tlsConn.Close()
 
 	if err = tlsConn.HandshakeContext(ctx); err != nil {
+		_ = tlsConn.Close()
 		var tlsAlert tls.AlertError
 		if errors.As(err, &tlsAlert) || tlsutil.IsTLSAlert(err) {
-			return probeOutcome{renegotiationMode: ModeNone}, nil
+			return c.probeRenegotiationDHE(ctx, host, port)
 		}
 
 		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
+	defer tlsConn.Close()
 
 	if !tap.gotServerHello || len(tap.clientFinishedBody) == 0 {
 		return probeOutcome{renegotiationMode: ModeNone}, errors.New("incomplete handshake capture for renegotiation probe")
@@ -290,6 +292,88 @@ func (c *ClientInitiatedRenegotiation) probeRenegotiation(ctx context.Context, h
 	return outcome, nil
 }
 
+func (c *ClientInitiatedRenegotiation) probeRenegotiationDHE(ctx context.Context, host, port string) (probeOutcome, error) {
+	target := net.JoinHostPort(host, port)
+	conn, err := c.dialFunc()(ctx, "tcp", target)
+	if err != nil {
+		return probeOutcome{renegotiationMode: ModeNone}, err
+	}
+
+	if err = c.startTLSFunc()(ctx, conn, port); err != nil {
+		_ = conn.Close()
+
+		return probeOutcome{renegotiationMode: ModeNone}, err
+	}
+
+	dheConn := dhetls.Client(conn, dhetls.Config{
+		MinVersion:           tls.VersionTLS10,
+		MaxVersion:           tls.VersionTLS12,
+		ServerName:           tlsutil.ServerNameFromHost(host),
+		CipherSuites:         dheCipherSuiteIDs(),
+		SecureRenegotiation:  true,
+		ExtendedMasterSecret: true,
+	})
+	defer dheConn.Close()
+
+	if err = dheConn.HandshakeContext(ctx); err != nil {
+		if tlsutil.IsTLSAlert(err) {
+			return probeOutcome{renegotiationMode: ModeNone}, nil
+		}
+
+		return probeOutcome{renegotiationMode: ModeNone}, err
+	}
+
+	session, err := newRecordSession(dheConn.Version(), dheConn.CipherSuite(), dheConn.MasterSecret(), dheConn.ClientRandom(), dheConn.ServerRandom())
+	if err != nil {
+		return probeOutcome{renegotiationMode: ModeNone}, err
+	}
+	session.syncState(dheConn.ClientSeq(), dheConn.ServerSeq(), dheConn.ClientLastCipherTail(), dheConn.ServerLastCipherTail())
+
+	secureReneg := dheConn.SecureRenegotiation()
+	renegHello, err := buildRenegotiationClientHello(host, dheConn.Version(), dheConn.CipherSuite(), secureReneg, dheConn.ClientVerifyData())
+	if err != nil {
+		return probeOutcome{renegotiationMode: ModeNone}, err
+	}
+
+	encryptedRecord, err := session.encryptRecord(tlsRecordTypeHandshake, renegHello)
+	if err != nil {
+		return probeOutcome{renegotiationMode: ModeNone}, err
+	}
+
+	if err = tlsutil.ApplyContextDeadline(ctx, conn); err != nil {
+		return probeOutcome{renegotiationMode: ModeNone}, err
+	}
+
+	if _, err = conn.Write(encryptedRecord); err != nil {
+		if tlsutil.IsConnectionClosed(err) {
+			return probeOutcome{secureReneg: secureReneg, renegotiationMode: ModeNone}, nil
+		}
+
+		return probeOutcome{renegotiationMode: ModeNone}, err
+	}
+
+	accepted, err := readRenegotiationReply(conn, session)
+	if err != nil {
+		return probeOutcome{renegotiationMode: ModeNone}, err
+	}
+
+	outcome := probeOutcome{
+		accepted:          accepted,
+		secureReneg:       secureReneg,
+		renegotiationMode: ModeNone,
+	}
+
+	if accepted {
+		if secureReneg {
+			outcome.renegotiationMode = ModeSecureClientInitiated
+		} else {
+			outcome.renegotiationMode = ModeInsecureClientInitiated
+		}
+	}
+
+	return outcome, nil
+}
+
 func extractClientVerifyData(session *recordSession, finishedBody []byte) ([]byte, error) {
 	pt, err := session.decryptClientRecordAtSeq(0, tlsRecordTypeHandshake, finishedBody)
 	if err != nil {
@@ -317,6 +401,11 @@ func buildRenegotiationClientHello(
 
 	ciphers := []uint16{negotiatedSuite}
 	for _, id := range supportedCipherSuiteIDs() {
+		if !slices.Contains(ciphers, id) {
+			ciphers = append(ciphers, id)
+		}
+	}
+	for _, id := range dheCipherSuiteIDs() {
 		if !slices.Contains(ciphers, id) {
 			ciphers = append(ciphers, id)
 		}

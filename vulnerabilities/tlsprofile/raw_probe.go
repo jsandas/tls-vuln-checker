@@ -11,7 +11,7 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"slices"
+	"strings"
 	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
@@ -53,44 +53,13 @@ type rawSSLv2Result struct {
 	Ciphers  []uint32
 }
 
-var dheCipherSuites = []uint16{
-	ftls.TLS_DHE_DSS_EXPORT_WITH_DES40_CBC_SHA,
-	ftls.TLS_DHE_DSS_WITH_DES_CBC_SHA,
-	ftls.TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA,
-	ftls.TLS_DHE_RSA_EXPORT_WITH_DES40_CBC_SHA,
-	ftls.TLS_DHE_RSA_WITH_DES_CBC_SHA,
-	ftls.TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA,
-	ftls.TLS_DHE_DSS_WITH_AES_128_CBC_SHA,
-	ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA,
-	ftls.TLS_DHE_DSS_WITH_AES_256_CBC_SHA,
-	ftls.TLS_DHE_RSA_WITH_AES_256_CBC_SHA,
-	ftls.TLS_DHE_DSS_WITH_AES_128_CBC_SHA256,
-	ftls.TLS_DHE_DSS_WITH_CAMELLIA_128_CBC_SHA,
-	ftls.TLS_DHE_RSA_WITH_CAMELLIA_128_CBC_SHA,
-	ftls.TLS_DHE_DSS_EXPORT1024_WITH_DES_CBC_SHA,
-	ftls.TLS_DHE_DSS_EXPORT1024_WITH_RC4_56_SHA,
-	ftls.TLS_DHE_DSS_WITH_RC4_128_SHA,
-	ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA256,
-	ftls.TLS_DHE_DSS_WITH_AES_256_CBC_SHA256,
-	ftls.TLS_DHE_RSA_WITH_AES_256_CBC_SHA256,
-	ftls.TLS_DHE_DSS_WITH_CAMELLIA_256_CBC_SHA,
-	ftls.TLS_DHE_RSA_WITH_CAMELLIA_256_CBC_SHA,
-	ftls.TLS_DHE_DSS_WITH_SEED_CBC_SHA,
-	ftls.TLS_DHE_RSA_WITH_SEED_CBC_SHA,
-	ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
-	ftls.TLS_DHE_RSA_WITH_AES_256_GCM_SHA384,
-	ftls.TLS_DHE_DSS_WITH_AES_128_GCM_SHA256,
-	ftls.TLS_DHE_DSS_WITH_AES_256_GCM_SHA384,
-	ftls.TLS_DHE_DSS_WITH_CAMELLIA_128_CBC_SHA256,
-	ftls.TLS_DHE_RSA_WITH_CAMELLIA_128_CBC_SHA256,
-	ftls.TLS_DHE_DSS_WITH_CAMELLIA_256_CBC_SHA256,
-	ftls.TLS_DHE_RSA_WITH_CAMELLIA_256_CBC_SHA256,
-	ftls.TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256_OLD,
-	ftls.TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-}
-
 func isDHESuite(suite uint16) bool {
-	return slices.Contains(dheCipherSuites, suite)
+	info, ok := ftls.CipherInfo(suite)
+	if !ok {
+		return false
+	}
+
+	return strings.Contains(info.Name, "_DHE_") || strings.Contains(info.Name, "_DH_anon_")
 }
 
 func (p *Profiler) performRawTLSHandshakeDefault(
