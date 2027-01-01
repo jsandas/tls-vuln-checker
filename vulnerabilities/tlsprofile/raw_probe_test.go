@@ -352,3 +352,32 @@ func TestPerformRawTLSHandshakeEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestIsDHESuite(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		suite uint16
+		want  bool
+	}{
+		{name: "dhe rsa", suite: ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256, want: true},
+		{name: "dhe dss", suite: ftls.TLS_DHE_DSS_WITH_AES_128_GCM_SHA256, want: true},
+		{name: "dh anon", suite: ftls.TLS_DH_anon_WITH_RC4_128_MD5, want: true},
+		{name: "static dh rsa", suite: ftls.TLS_DH_RSA_WITH_AES_128_CBC_SHA, want: true},
+		{name: "static dh dss", suite: ftls.TLS_DH_DSS_WITH_AES_128_GCM_SHA256, want: true},
+		{name: "dhe psk excluded", suite: ftls.TLS_DHE_PSK_WITH_AES_128_GCM_SHA256, want: false},
+		{name: "ecdhe rsa excluded", suite: ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, want: false},
+		{name: "rsa excluded", suite: ftls.TLS_RSA_WITH_AES_128_CBC_SHA, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := isDHESuite(tc.suite); got != tc.want {
+				t.Fatalf("isDHESuite(0x%04x) = %v, want %v", tc.suite, got, tc.want)
+			}
+		})
+	}
+}

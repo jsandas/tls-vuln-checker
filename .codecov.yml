@@ -1,3 +1,4 @@
 ignore:
+  - "internal/dhetls/dhetest/**"
   - "internal/poodletest/**"
   - "internal/testutil/**"

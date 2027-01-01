@@ -12,6 +12,7 @@ import (
 
 	"github.com/jsandas/starttls-go/starttls"
 
+	"github.com/jsandas/tls-vuln-checker/v2/internal/dhetls"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/poodlecommon"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
@@ -128,6 +129,7 @@ func (p *Prober) readTimeout() time.Duration {
 type probeTarget struct {
 	version      uint16
 	cipherSuites []uint16
+	useDHE       bool
 }
 
 // ProfileBuilderFunc builds a TLS capability profile for a target endpoint.
@@ -416,11 +418,18 @@ func selectProbeTargets(profile *tlsprofile.Profile) []probeTarget {
 	versions := []uint16{tls.VersionTLS12, tls.VersionTLS11, tls.VersionTLS10}
 
 	if profile == nil {
-		targets := make([]probeTarget, 0, len(versions))
+		targets := make([]probeTarget, 0, len(versions)*2)
 		for _, v := range versions {
 			targets = append(targets, probeTarget{
 				version:      v,
 				cipherSuites: GoSupportedCBCSuitesForVersion(v),
+			})
+		}
+		for _, v := range versions {
+			targets = append(targets, probeTarget{
+				version:      v,
+				cipherSuites: dheSupportedCBCSuitesForVersion(v),
+				useDHE:       true,
 			})
 		}
 
@@ -436,23 +445,44 @@ func selectProbeTargets(profile *tlsprofile.Profile) []probeTarget {
 		}
 
 		goSuites := GoSupportedCBCSuitesForVersion(v)
-		fallback = append(fallback, probeTarget{
-			version:      v,
-			cipherSuites: goSuites,
-		})
+		dheSuites := dheSupportedCBCSuitesForVersion(v)
+		fallback = append(fallback,
+			probeTarget{
+				version:      v,
+				cipherSuites: goSuites,
+			},
+			probeTarget{
+				version:      v,
+				cipherSuites: dheSuites,
+				useDHE:       true,
+			},
+		)
 
 		profileSuites := profile.CipherSuitesForVersion(v)
-		var common []uint16
+		var commonGo []uint16
 		for _, s := range goSuites {
 			if slices.Contains(profileSuites, s) {
-				common = append(common, s)
+				commonGo = append(commonGo, s)
 			}
 		}
-
-		if len(common) > 0 {
+		if len(commonGo) > 0 {
 			matched = append(matched, probeTarget{
 				version:      v,
-				cipherSuites: common,
+				cipherSuites: commonGo,
+			})
+		}
+
+		var commonDHE []uint16
+		for _, s := range dheSuites {
+			if slices.Contains(profileSuites, s) {
+				commonDHE = append(commonDHE, s)
+			}
+		}
+		if len(commonDHE) > 0 {
+			matched = append(matched, probeTarget{
+				version:      v,
+				cipherSuites: commonDHE,
+				useDHE:       true,
 			})
 		}
 	}
@@ -545,43 +575,70 @@ func (p *Prober) runAppDataProbe(
 		return Behavior{}, probeTarget{}, err
 	}
 
-	var keyLog tlsutil.LockedBuffer
-	tap := &handshakeTapConn{Conn: rawConn}
+	var (
+		version uint16
+		suite   uint16
+		session *cbcSession
+	)
 
-	cfg := &tls.Config{
-		//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
-		InsecureSkipVerify: true,
-		MinVersion:         target.version,
-		MaxVersion:         target.version,
-		ServerName:         tlsutil.ServerNameFromHost(host),
-		CipherSuites:       target.cipherSuites,
-		KeyLogWriter:       &keyLog,
+	if target.useDHE {
+		dheConn := dhetls.Client(rawConn, dhetls.Config{
+			MinVersion:           target.version,
+			MaxVersion:           target.version,
+			ServerName:           tlsutil.ServerNameFromHost(host),
+			CipherSuites:         target.cipherSuites,
+			ExtendedMasterSecret: true,
+		})
+		if err = dheConn.HandshakeContext(probeCtx); err != nil {
+			return Behavior{}, probeTarget{}, err
+		}
+
+		version = dheConn.Version()
+		suite = dheConn.CipherSuite()
+		session, err = newCBCSession(version, suite, dheConn.MasterSecret(), dheConn.ClientRandom(), dheConn.ServerRandom())
+		if err != nil {
+			return Behavior{}, probeTarget{}, err
+		}
+		session.syncPostHandshakeState(dheConn.ClientSeq(), dheConn.ServerSeq(), dheConn.ClientLastCipherTail(), dheConn.ServerLastCipherTail())
+	} else {
+		var keyLog tlsutil.LockedBuffer
+		tap := &handshakeTapConn{Conn: rawConn}
+
+		cfg := &tls.Config{
+			//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
+			InsecureSkipVerify: true,
+			MinVersion:         target.version,
+			MaxVersion:         target.version,
+			ServerName:         tlsutil.ServerNameFromHost(host),
+			CipherSuites:       target.cipherSuites,
+			KeyLogWriter:       &keyLog,
+		}
+
+		tlsConn := tls.Client(tap, cfg)
+		if err = tlsConn.HandshakeContext(probeCtx); err != nil {
+			return Behavior{}, probeTarget{}, err
+		}
+
+		if !tap.gotServerHello {
+			return Behavior{}, probeTarget{}, errors.New("server hello was not captured during handshake")
+		}
+
+		clientRandom, masterSecret, parseErr := tlsutil.ParseKeyLogMasterSecret(keyLog.Bytes())
+		if parseErr != nil {
+			return Behavior{}, probeTarget{}, parseErr
+		}
+
+		state := tlsConn.ConnectionState()
+		version = state.Version
+		suite = state.CipherSuite
+
+		session, err = newCBCSession(version, suite, masterSecret, clientRandom, tap.serverRandom)
+		if err != nil {
+			return Behavior{}, probeTarget{}, err
+		}
+
+		session.syncPostHandshakeState(tap.clientSeq, tap.serverSeq, tap.clientLastCipherTail, tap.serverLastCipherTail)
 	}
-
-	tlsConn := tls.Client(tap, cfg)
-	if err = tlsConn.HandshakeContext(probeCtx); err != nil {
-		return Behavior{}, probeTarget{}, err
-	}
-
-	if !tap.gotServerHello {
-		return Behavior{}, probeTarget{}, errors.New("server hello was not captured during handshake")
-	}
-
-	clientRandom, masterSecret, err := tlsutil.ParseKeyLogMasterSecret(keyLog.Bytes())
-	if err != nil {
-		return Behavior{}, probeTarget{}, err
-	}
-
-	state := tlsConn.ConnectionState()
-	version := state.Version
-	suite := state.CipherSuite
-
-	session, err := newCBCSession(version, suite, masterSecret, clientRandom, tap.serverRandom)
-	if err != nil {
-		return Behavior{}, probeTarget{}, err
-	}
-
-	session.syncPostHandshakeState(tap.clientSeq, tap.serverSeq, tap.clientLastCipherTail, tap.serverLastCipherTail)
 
 	crafted, err := session.encryptRecord(tlsRecordTypeApplicationData, []byte("GET / HTTP/1.0\r\n\r\n"), vector)
 	if err != nil {
@@ -608,6 +665,7 @@ func (p *Prober) runAppDataProbe(
 	pinned := probeTarget{
 		version:      version,
 		cipherSuites: []uint16{suite},
+		useDHE:       target.useDHE,
 	}
 
 	return behavior, pinned, nil
@@ -636,84 +694,110 @@ func (p *Prober) runFinishedProbe(
 		return Behavior{}, probeTarget{}, err
 	}
 
-	var keyLog tlsutil.LockedBuffer
-	var negotiatedVersion uint16
-	var negotiatedSuite uint16
-	var interceptErr error
+	var (
+		negotiatedVersion uint16
+		negotiatedSuite   uint16
+	)
 
-	tap := &handshakeTapConn{Conn: rawConn}
-	tap.interceptFinished = func(recType uint8, recBody []byte) ([]byte, error) {
-		if !tap.gotServerHello {
-			interceptErr = errors.New("server hello was not captured before finished")
+	if target.useDHE {
+		dheConn := dhetls.Client(rawConn, dhetls.Config{
+			MinVersion:           target.version,
+			MaxVersion:           target.version,
+			ServerName:           tlsutil.ServerNameFromHost(host),
+			CipherSuites:         target.cipherSuites,
+			ExtendedMasterSecret: true,
+			EncryptFinished: func(params dhetls.HandshakeParams, finishedPlaintext []byte) ([]byte, error) {
+				session, sessErr := newCBCSession(params.Version, params.CipherSuite, params.MasterSecret, params.ClientRandom, params.ServerRandom)
+				if sessErr != nil {
+					return nil, sessErr
+				}
+				negotiatedVersion = params.Version
+				negotiatedSuite = params.CipherSuite
 
-			return nil, interceptErr
-		}
-
-		clientRandom, masterSecret, parseErr := tlsutil.ParseKeyLogMasterSecret(keyLog.Bytes())
-		if parseErr != nil {
-			interceptErr = parseErr
-
-			return nil, interceptErr
-		}
-
-		session, sessErr := newCBCSession(tap.serverVersion, tap.cipherSuite, masterSecret, clientRandom, tap.serverRandom)
-		if sessErr != nil {
-			interceptErr = sessErr
-
-			return nil, interceptErr
-		}
-
-		origClientIV := append([]byte(nil), session.clientIV...)
-
-		finishedPlaintext, decErr := session.decryptClientRecord(recType, recBody)
-		if decErr != nil {
-			interceptErr = fmt.Errorf("decrypt client finished: %w", decErr)
-
-			return nil, interceptErr
-		}
-
-		session.clientSeq = 0
-		copy(session.clientIV, origClientIV)
-
-		crafted, encErr := session.encryptRecord(recType, finishedPlaintext, vector)
-		if encErr != nil {
-			interceptErr = encErr
-
-			return nil, interceptErr
-		}
-
-		negotiatedVersion = tap.serverVersion
-		negotiatedSuite = tap.cipherSuite
-
-		return crafted, nil
-	}
-
-	cfg := &tls.Config{
-		//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
-		InsecureSkipVerify: true,
-		MinVersion:         target.version,
-		MaxVersion:         target.version,
-		ServerName:         tlsutil.ServerNameFromHost(host),
-		CipherSuites:       target.cipherSuites,
-		KeyLogWriter:       &keyLog,
-	}
-
-	tlsConn := tls.Client(tap, cfg)
-	err = tlsConn.HandshakeContext(probeCtx)
-	if !tap.intercepted {
-		if interceptErr != nil {
-			return Behavior{}, probeTarget{}, interceptErr
-		}
-
-		if err != nil {
+				return session.encryptRecord(tlsRecordTypeHandshake, finishedPlaintext, vector)
+			},
+		})
+		if err = dheConn.HandshakeContext(probeCtx); err != nil {
 			return Behavior{}, probeTarget{}, err
 		}
+	} else {
+		var keyLog tlsutil.LockedBuffer
+		var interceptErr error
 
-		return Behavior{}, probeTarget{}, errors.New("client finished record was not intercepted")
-	}
+		tap := &handshakeTapConn{Conn: rawConn}
+		tap.interceptFinished = func(recType uint8, recBody []byte) ([]byte, error) {
+			if !tap.gotServerHello {
+				interceptErr = errors.New("server hello was not captured before finished")
 
-	if err != nil && !errors.Is(err, errFinishedIntercepted) {
-		return Behavior{}, probeTarget{}, err
+				return nil, interceptErr
+			}
+
+			clientRandom, masterSecret, parseErr := tlsutil.ParseKeyLogMasterSecret(keyLog.Bytes())
+			if parseErr != nil {
+				interceptErr = parseErr
+
+				return nil, interceptErr
+			}
+
+			session, sessErr := newCBCSession(tap.serverVersion, tap.cipherSuite, masterSecret, clientRandom, tap.serverRandom)
+			if sessErr != nil {
+				interceptErr = sessErr
+
+				return nil, interceptErr
+			}
+
+			origClientIV := append([]byte(nil), session.clientIV...)
+
+			finishedPlaintext, decErr := session.decryptClientRecord(recType, recBody)
+			if decErr != nil {
+				interceptErr = fmt.Errorf("decrypt client finished: %w", decErr)
+
+				return nil, interceptErr
+			}
+
+			session.clientSeq = 0
+			copy(session.clientIV, origClientIV)
+
+			crafted, encErr := session.encryptRecord(recType, finishedPlaintext, vector)
+			if encErr != nil {
+				interceptErr = encErr
+
+				return nil, interceptErr
+			}
+
+			negotiatedVersion = tap.serverVersion
+			negotiatedSuite = tap.cipherSuite
+
+			return crafted, nil
+		}
+
+		cfg := &tls.Config{
+			//gosec:disable G402 -- InsecureSkipVerify is intentionally used by this TLS vulnerability scanner.
+			InsecureSkipVerify: true,
+			MinVersion:         target.version,
+			MaxVersion:         target.version,
+			ServerName:         tlsutil.ServerNameFromHost(host),
+			CipherSuites:       target.cipherSuites,
+			KeyLogWriter:       &keyLog,
+		}
+
+		tlsConn := tls.Client(tap, cfg)
+		err = tlsConn.HandshakeContext(probeCtx)
+		if !tap.intercepted {
+			if interceptErr != nil {
+				return Behavior{}, probeTarget{}, interceptErr
+			}
+
+			if err != nil {
+				return Behavior{}, probeTarget{}, err
+			}
+
+			return Behavior{}, probeTarget{}, errors.New("client finished record was not intercepted")
+		}
+
+		if err != nil && !errors.Is(err, errFinishedIntercepted) {
+			return Behavior{}, probeTarget{}, err
+		}
 	}
 
 	if err = tlsutil.ApplyReadDeadline(probeCtx, rawConn, p.readTimeout()); err != nil {
@@ -729,6 +813,7 @@ func (p *Prober) runFinishedProbe(
 	pinned := probeTarget{
 		version:      negotiatedVersion,
 		cipherSuites: []uint16{negotiatedSuite},
+		useDHE:       target.useDHE,
 	}
 
 	return behavior, pinned, nil

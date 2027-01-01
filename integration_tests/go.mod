@@ -6,8 +6,8 @@ replace github.com/jsandas/tls-vuln-checker/v2 => ../
 
 require (
 	github.com/jsandas/debian-weakkeys v1.1.0
-	github.com/jsandas/tls-simulator v1.2.1
-	github.com/jsandas/tls-vuln-checker/v2 v2.0.0
+	github.com/jsandas/tls-simulator v1.4.0
+	github.com/jsandas/tls-vuln-checker/v2 v2.5.0
 )
 
 require (

@@ -14,6 +14,7 @@ import (
 
 	"github.com/jsandas/tls-simulator/ftls"
 
+	"github.com/jsandas/tls-vuln-checker/v2/internal/dhetls/dhetest"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/result"
@@ -645,5 +646,91 @@ func TestCheckConsistencyAndProfileBehavior(t *testing.T) {
 	}
 	if err := tbBuilder.Check("example.com", "443"); err != nil || !probeCalled || tbBuilder.Status() != result.Vulnerable {
 		t.Fatalf("expected vulnerable via ProfileBuilder, got err=%v called=%v status=%s", err, probeCalled, tbBuilder.Status())
+	}
+}
+
+func TestDHEOnlyTicketbleedFallback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		ticket     []byte
+		leakSID    bool
+		wantStatus string
+	}{
+		{name: "vulnerable leaked session id", ticket: []byte("dhe-ticket"), leakSID: true, wantStatus: result.Vulnerable},
+		{name: "safe echoed 1-byte session id", ticket: []byte("dhe-ticket"), leakSID: false, wantStatus: result.NotVulnerable},
+		{name: "no ticket issued", ticket: nil, leakSID: false, wantStatus: result.NotVulnerable},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var dials atomic.Int32
+			tb := Ticketbleed{
+				StartTLS: testutil.NoopStartTLS,
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					n := dials.Add(1)
+					cConn, sConn := net.Pipe()
+					go func() {
+						defer sConn.Close()
+						_ = sConn.SetDeadline(time.Now().Add(3 * time.Second))
+						if n <= 2 {
+							_, _ = dhetest.Handshake(sConn, dhetest.ServerConfig{
+								Version:       tls.VersionTLS12,
+								CipherSuite:   ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+								SessionTicket: tc.ticket,
+							})
+
+							return
+						}
+						hr := tlsutil.NewHandshakeReader(sConn)
+						chMsg, err := hr.Next()
+						if err != nil {
+							return
+						}
+						ch := &ftls.ClientHelloMsg{}
+						if !ch.Unmarshal(chMsg.Raw) {
+							return
+						}
+						sid := append([]byte(nil), ch.SessionId...)
+						if tc.leakSID && len(sid) == 1 {
+							leaked := make([]byte, 32)
+							leaked[0] = sid[0]
+							leaked[1] = 0xbe
+							leaked[2] = 0xef
+							sid = leaked
+						}
+						sh := &ftls.ServerHelloMsg{
+							Vers:              ftls.VersionTLS12,
+							Random:            make([]byte, 32),
+							SessionId:         sid,
+							CipherSuite:       ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+							CompressionMethod: ftls.CompressionNone,
+						}
+						shBytes, err := sh.Marshal()
+						if err != nil {
+							return
+						}
+						rec1, _ := tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, ftls.VersionTLS12, shBytes)
+						rec2, _ := tlsutil.BuildTLSRecord(tlsutil.RecordTypeChangeCipherSpec, ftls.VersionTLS12, []byte{0x01})
+						_, _ = sConn.Write(append(rec1, rec2...))
+					}()
+
+					return cConn, nil
+				},
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			if err := tb.CheckContext(ctx, "dh2048.badssl.com", "443"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tb.Vulnerable != tc.wantStatus {
+				t.Fatalf("expected %s, got %s", tc.wantStatus, tb.Vulnerable)
+			}
+		})
 	}
 }

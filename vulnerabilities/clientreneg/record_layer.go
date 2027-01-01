@@ -76,6 +76,26 @@ var supportedSuiteSpecs = []suiteSpec{
 	{id: tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA, mode: modeCBC, keyLen: 24, ivLen: 8, macLen: 20, blockSize: 8, is3DES: true},
 }
 
+var dheSuiteSpecs = []suiteSpec{
+	// TLS 1.2 DHE AEAD suites
+	{id: ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256, mode: modeGCM, keyLen: 16, ivLen: 4, tls12Only: true},
+	{id: ftls.TLS_DHE_RSA_WITH_AES_256_GCM_SHA384, mode: modeGCM, keyLen: 32, ivLen: 4, prfSHA384: true, tls12Only: true},
+	{id: ftls.TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256, mode: modeChaCha20, keyLen: 32, ivLen: 12, tls12Only: true},
+	{id: ftls.TLS_DHE_DSS_WITH_AES_128_GCM_SHA256, mode: modeGCM, keyLen: 16, ivLen: 4, tls12Only: true},
+	{id: ftls.TLS_DHE_DSS_WITH_AES_256_GCM_SHA384, mode: modeGCM, keyLen: 32, ivLen: 4, prfSHA384: true, tls12Only: true},
+	// TLS 1.0 - 1.2 DHE CBC suites
+	{id: ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA256, mode: modeCBC, keyLen: 16, ivLen: 16, macLen: 32, blockSize: 16, macSHA256: true, tls12Only: true},
+	{id: ftls.TLS_DHE_RSA_WITH_AES_256_CBC_SHA256, mode: modeCBC, keyLen: 32, ivLen: 16, macLen: 32, blockSize: 16, macSHA256: true, tls12Only: true},
+	{id: ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA, mode: modeCBC, keyLen: 16, ivLen: 16, macLen: 20, blockSize: 16},
+	{id: ftls.TLS_DHE_RSA_WITH_AES_256_CBC_SHA, mode: modeCBC, keyLen: 32, ivLen: 16, macLen: 20, blockSize: 16},
+	{id: ftls.TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA, mode: modeCBC, keyLen: 24, ivLen: 8, macLen: 20, blockSize: 8, is3DES: true},
+	{id: ftls.TLS_DHE_DSS_WITH_AES_128_CBC_SHA256, mode: modeCBC, keyLen: 16, ivLen: 16, macLen: 32, blockSize: 16, macSHA256: true, tls12Only: true},
+	{id: ftls.TLS_DHE_DSS_WITH_AES_256_CBC_SHA256, mode: modeCBC, keyLen: 32, ivLen: 16, macLen: 32, blockSize: 16, macSHA256: true, tls12Only: true},
+	{id: ftls.TLS_DHE_DSS_WITH_AES_128_CBC_SHA, mode: modeCBC, keyLen: 16, ivLen: 16, macLen: 20, blockSize: 16},
+	{id: ftls.TLS_DHE_DSS_WITH_AES_256_CBC_SHA, mode: modeCBC, keyLen: 32, ivLen: 16, macLen: 20, blockSize: 16},
+	{id: ftls.TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA, mode: modeCBC, keyLen: 24, ivLen: 8, macLen: 20, blockSize: 8, is3DES: true},
+}
+
 func supportedCipherSuiteIDs() []uint16 {
 	ids := make([]uint16, 0, len(supportedSuiteSpecs))
 	for _, spec := range supportedSuiteSpecs {
@@ -85,8 +105,23 @@ func supportedCipherSuiteIDs() []uint16 {
 	return ids
 }
 
+func dheCipherSuiteIDs() []uint16 {
+	ids := make([]uint16, 0, len(dheSuiteSpecs))
+	for _, spec := range dheSuiteSpecs {
+		ids = append(ids, spec.id)
+	}
+
+	return ids
+}
+
 func lookupSuiteSpec(id uint16) (suiteSpec, bool) {
 	for _, spec := range supportedSuiteSpecs {
+		if spec.id == id {
+			return spec, true
+		}
+	}
+
+	for _, spec := range dheSuiteSpecs {
 		if spec.id == id {
 			return spec, true
 		}
@@ -559,14 +594,15 @@ func xorChaChaNonce(implicitIV []byte, seq uint64) []byte {
 type renegTapConn struct {
 	net.Conn
 
-	gotServerHello            bool
-	serverRandom              []byte
-	serverSecureRenegotiation bool
-	serverEncrypted           bool
-	serverSeq                 uint64
-	serverLastCipherTail      []byte
-	serverRecordBuf           []byte
-	serverHandshakeBuf        []byte
+	gotServerHello             bool
+	serverRandom               []byte
+	serverSecureRenegotiation  bool
+	serverExtendedMasterSecret bool
+	serverEncrypted            bool
+	serverSeq                  uint64
+	serverLastCipherTail       []byte
+	serverRecordBuf            []byte
+	serverHandshakeBuf         []byte
 
 	clientEncrypted      bool
 	clientSeq            uint64
@@ -663,6 +699,7 @@ func (c *renegTapConn) parseServerHandshakeMessages() {
 				c.gotServerHello = true
 				c.serverRandom = append([]byte(nil), sh.Random...)
 				c.serverSecureRenegotiation = sh.SecureRenegotiationSupported
+				c.serverExtendedMasterSecret = sh.ExtendedMasterSecret
 			}
 		}
 	}

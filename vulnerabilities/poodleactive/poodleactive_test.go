@@ -23,6 +23,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jsandas/tls-simulator/ftls"
+
+	"github.com/jsandas/tls-vuln-checker/v2/internal/dhetls"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/dhetls/dhetest"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 	"github.com/jsandas/tls-vuln-checker/v2/internal/tlsutil"
 	"github.com/jsandas/tls-vuln-checker/v2/vulnerabilities/tlsprofile"
@@ -532,17 +536,30 @@ func TestSelectProbeTargetsAndHelpers(t *testing.T) {
 		t.Fatalf("unexpected matched targets: %+v", targets)
 	}
 
-	// Non-Go suite in profile falls back to Go-supported CBC suites for that version.
+	// DHE-only suite in profile produces a DHE target directly.
 	dheOnly := &tlsprofile.Profile{
 		SupportedVersions: []uint16{tls.VersionTLS12},
 		SupportedCipherSuites: map[uint16][]uint16{
-			tls.VersionTLS12: {0x0033},
+			tls.VersionTLS12: {ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA},
 		},
 	}
 
-	fallbackTargets := selectProbeTargets(dheOnly)
-	if len(fallbackTargets) != 1 || len(fallbackTargets[0].cipherSuites) == 0 {
-		t.Fatalf("expected Go CBC fallback targets, got %+v", fallbackTargets)
+	dheTargets := selectProbeTargets(dheOnly)
+	if len(dheTargets) != 1 || !dheTargets[0].useDHE || len(dheTargets[0].cipherSuites) != 1 || dheTargets[0].cipherSuites[0] != ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA {
+		t.Fatalf("expected single DHE target for TLS_DHE_RSA_WITH_AES_128_CBC_SHA, got %+v", dheTargets)
+	}
+
+	// Unsupported CBC suite falls back to Go and DHE CBC targets for that version.
+	unsupportedOnly := &tlsprofile.Profile{
+		SupportedVersions: []uint16{tls.VersionTLS12},
+		SupportedCipherSuites: map[uint16][]uint16{
+			tls.VersionTLS12: {ftls.TLS_RSA_WITH_CAMELLIA_128_CBC_SHA},
+		},
+	}
+
+	fallbackTargets := selectProbeTargets(unsupportedOnly)
+	if len(fallbackTargets) < 2 || fallbackTargets[0].useDHE || !fallbackTargets[1].useDHE {
+		t.Fatalf("expected Go and DHE CBC fallback targets, got %+v", fallbackTargets)
 	}
 
 	if KindPOODLETLS.String() == "" || KindZombiePOODLE.String() == "" || KindGOLDENDOODLE.String() == "" || KindSleepingPOODLE.String() == "" {
@@ -1232,5 +1249,174 @@ func TestFallbackAndReadBehaviorBranches(t *testing.T) {
 	}
 	if _, _, err := proberEOF.runAppDataProbe(context.Background(), "127.0.0.1", "443", targets[0], VectorValid); err == nil {
 		t.Fatal("expected handshake error from runAppDataProbe")
+	}
+}
+
+func serveSimulatedDHECBCServer(t *testing.T, conn net.Conn, version, suite uint16, mode simServerMode) {
+	t.Helper()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	srvSess, err := dhetest.Handshake(conn, dhetest.ServerConfig{
+		Version:     version,
+		CipherSuite: suite,
+	})
+	if err != nil {
+		return
+	}
+
+	cbcSess, err := newCBCSession(srvSess.Version, srvSess.CipherSuite, srvSess.MasterSecret, srvSess.ClientRandom, srvSess.ServerRandom)
+	if err != nil {
+		return
+	}
+	cbcSess.syncPostHandshakeState(1, 1, nil, nil)
+
+	recType, _, payload, err := tlsutil.ReadTLSRecord(conn)
+	if err != nil {
+		return
+	}
+	insp := inspectClientCBCRecord(t, cbcSess, recType, payload)
+
+	sendEncAlert := func(desc uint8) {
+		rec, encErr := srvSess.Session.EncryptServerRecord(tlsRecordTypeAlert, []byte{alertLevelFatal, desc})
+		if encErr == nil {
+			_, _ = conn.Write(rec)
+		}
+	}
+
+	switch mode {
+	case modePatched:
+		sendEncAlert(20)
+	case modePOODLETLS:
+		if insp.validMAC {
+			rec, encErr := srvSess.Session.EncryptServerRecord(tlsRecordTypeApplicationData, []byte("HTTP/1.0 200 OK\r\n\r\n"))
+			if encErr == nil {
+				_, _ = conn.Write(rec)
+			}
+
+			return
+		}
+		sendEncAlert(20)
+	case modeZombiePOODLE:
+		if insp.validMAC && !insp.validPad {
+			sendEncAlert(22)
+
+			return
+		}
+		sendEncAlert(20)
+	case modeGOLDENDOODLE:
+		if !insp.validPad {
+			sendEncAlert(22)
+
+			return
+		}
+		sendEncAlert(20)
+	}
+}
+
+func serveDHEFinishedServer(t *testing.T, conn net.Conn, version, suite uint16, vuln bool) {
+	t.Helper()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	_, _ = dhetest.Handshake(conn, dhetest.ServerConfig{
+		Version:               version,
+		CipherSuite:           suite,
+		StopAfterClientFinRec: true,
+		OnClientFinished: func(_ net.Conn, srvSess *dhetls.RecordSession, recType uint8, payload []byte) error {
+			_, err := srvSess.DecryptClientRecord(recType, payload)
+			if vuln && err != nil && err.Error() == "invalid cbc padding bytes" {
+				rec, _ := tlsutil.BuildTLSRecord(tlsRecordTypeAlert, version, []byte{alertLevelFatal, 22})
+				_, _ = conn.Write(rec)
+
+				return nil
+			}
+			rec, _ := tlsutil.BuildTLSRecord(tlsRecordTypeAlert, version, []byte{alertLevelFatal, 20})
+			_, _ = conn.Write(rec)
+
+			return nil
+		},
+	})
+}
+
+func TestDHEOnlyAllVariants(t *testing.T) {
+	t.Parallel()
+
+	profile := &tlsprofile.Profile{
+		Host:              "dh2048.badssl.com",
+		Port:              "443",
+		SupportedVersions: []uint16{tls.VersionTLS12},
+		SupportedCipherSuites: map[uint16][]uint16{
+			tls.VersionTLS12: {ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA},
+		},
+	}
+
+	makeProber := func(srvFn func(net.Conn)) *Prober {
+		return &Prober{
+			StartTLS:    testutil.NoopStartTLS,
+			Timeout:     3 * time.Second,
+			ReadTimeout: 200 * time.Millisecond,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				cConn, sConn := net.Pipe()
+				go func() {
+					defer sConn.Close()
+					srvFn(sConn)
+				}()
+
+				return cConn, nil
+			},
+		}
+	}
+
+	appCases := []struct {
+		name string
+		kind OracleKind
+		mode simServerMode
+		want bool
+	}{
+		{name: "POODLE-TLS vulnerable", kind: KindPOODLETLS, mode: modePOODLETLS, want: true},
+		{name: "POODLE-TLS safe", kind: KindPOODLETLS, mode: modePatched, want: false},
+		{name: "ZombiePOODLE vulnerable", kind: KindZombiePOODLE, mode: modeZombiePOODLE, want: true},
+		{name: "ZombiePOODLE safe", kind: KindZombiePOODLE, mode: modePatched, want: false},
+		{name: "GOLDENDOODLE vulnerable", kind: KindGOLDENDOODLE, mode: modeGOLDENDOODLE, want: true},
+		{name: "GOLDENDOODLE safe", kind: KindGOLDENDOODLE, mode: modePatched, want: false},
+	}
+
+	for _, tc := range appCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := makeProber(func(sConn net.Conn) {
+				serveSimulatedDHECBCServer(t, sConn, tls.VersionTLS12, ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA, tc.mode)
+			})
+			got, err := p.CheckVariant(context.Background(), profile.Host, profile.Port, profile, tc.kind)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("expected detected=%v, got %v", tc.want, got)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		vuln bool
+	}{
+		{name: "SleepingPOODLE vulnerable", vuln: true},
+		{name: "SleepingPOODLE safe", vuln: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := makeProber(func(sConn net.Conn) {
+				serveDHEFinishedServer(t, sConn, tls.VersionTLS12, ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA, tc.vuln)
+			})
+			got, err := p.CheckVariant(context.Background(), profile.Host, profile.Port, profile, KindSleepingPOODLE)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.vuln {
+				t.Fatalf("expected detected=%v, got %v", tc.vuln, got)
+			}
+		})
 	}
 }

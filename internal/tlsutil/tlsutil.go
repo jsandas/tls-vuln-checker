@@ -3,6 +3,7 @@ package tlsutil
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
@@ -98,6 +99,16 @@ func IsClosedOrTimeout(err error) bool {
 func IsTLSAlert(err error) bool {
 	if err == nil {
 		return false
+	}
+
+	var alertErr *AlertError
+	if errors.As(err, &alertErr) {
+		return true
+	}
+
+	var tlsAlert tls.AlertError
+	if errors.As(err, &tlsAlert) {
+		return true
 	}
 
 	var opErr *net.OpError
