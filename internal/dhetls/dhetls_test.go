@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"io"
+	"math/big"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -235,5 +238,177 @@ func TestHelpers(t *testing.T) {
 	}
 	if !dhetls.UsesSHA384PRF(ftls.TLS_DHE_RSA_WITH_AES_256_GCM_SHA384) || dhetls.UsesSHA384PRF(ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256) {
 		t.Fatal("unexpected UsesSHA384PRF results")
+	}
+}
+
+func TestHandshakeDeadlines(t *testing.T) {
+	t.Parallel()
+
+	t.Run("preserves tighter socket deadline over long context", func(t *testing.T) {
+		t.Parallel()
+
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		defer serverConn.Close()
+
+		go func() {
+			buf := make([]byte, 512)
+			_, _ = serverConn.Read(buf)
+			// Stall without replying until client times out.
+			time.Sleep(time.Second)
+		}()
+
+		if err := clientConn.SetDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+			t.Fatalf("SetDeadline: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		conn := dhetls.Client(clientConn, dhetls.Config{
+			MinVersion:   tls.VersionTLS12,
+			MaxVersion:   tls.VersionTLS12,
+			CipherSuites: dhetls.AllCipherSuites(),
+		})
+		start := time.Now()
+		err := conn.HandshakeContext(ctx)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("expected tighter socket deadline to fire promptly, took %v", elapsed)
+		}
+	})
+
+	t.Run("context deadline interrupts stalled server", func(t *testing.T) {
+		t.Parallel()
+
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		defer serverConn.Close()
+
+		go func() {
+			buf := make([]byte, 512)
+			_, _ = serverConn.Read(buf)
+			time.Sleep(time.Second)
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		conn := dhetls.Client(clientConn, dhetls.Config{
+			MinVersion:   tls.VersionTLS12,
+			MaxVersion:   tls.VersionTLS12,
+			CipherSuites: dhetls.AllCipherSuites(),
+		})
+		start := time.Now()
+		err := conn.HandshakeContext(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("expected context deadline to fire promptly, took %v", elapsed)
+		}
+	})
+}
+
+func TestHandshakeRejectsInvalidDHParams(t *testing.T) {
+	t.Parallel()
+
+	oversizedP := new(big.Int).SetBit(new(big.Int), 8192, 1)
+	oversizedP.SetBit(oversizedP, 0, 1) // odd, 8193 bits
+
+	evenP := big.NewInt(0x10002)
+	validP := big.NewInt(0x10001)
+	pMinusOne := new(big.Int).Sub(validP, big.NewInt(1))
+
+	cases := []struct {
+		name    string
+		p       *big.Int
+		g       *big.Int
+		ys      *big.Int
+		wantErr string
+	}{
+		{name: "oversized dh_p", p: oversizedP, g: big.NewInt(2), ys: big.NewInt(3), wantErr: "dh_p too large"},
+		{name: "even dh_p", p: evenP, g: big.NewInt(2), ys: big.NewInt(3), wantErr: "even dh_p"},
+		{name: "degenerate dh_g p-1", p: validP, g: pMinusOne, ys: big.NewInt(3), wantErr: "invalid dh_g"},
+		{name: "degenerate dh_Ys p-1", p: validP, g: big.NewInt(2), ys: pMinusOne, wantErr: "invalid dh_Ys"},
+	}
+
+	writeVec := func(buf *bytes.Buffer, v *big.Int) {
+		b := v.Bytes()
+		var lenBuf [2]byte
+		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(b)))
+		buf.Write(lenBuf[:])
+		buf.Write(b)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+
+			go func() {
+				defer serverConn.Close()
+				_ = serverConn.SetDeadline(time.Now().Add(3 * time.Second))
+				buf := make([]byte, 1024)
+				_, _ = serverConn.Read(buf)
+
+				sh := &ftls.ServerHelloMsg{
+					Vers:              ftls.VersionTLS12,
+					Random:            make([]byte, 32),
+					CipherSuite:       ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+					CompressionMethod: ftls.CompressionNone,
+				}
+				shBytes, err := sh.Marshal()
+				if err != nil {
+					return
+				}
+				shRec, err := tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, tls.VersionTLS12, shBytes)
+				if err != nil {
+					return
+				}
+
+				var skeBody bytes.Buffer
+				writeVec(&skeBody, tc.p)
+				writeVec(&skeBody, tc.g)
+				writeVec(&skeBody, tc.ys)
+				skeLen := skeBody.Len()
+				skeMsg := make([]byte, 4+skeLen)
+				skeMsg[0] = ftls.TypeServerKeyExchange
+				skeMsg[1] = byte(skeLen >> 16)
+				skeMsg[2] = byte(skeLen >> 8)
+				skeMsg[3] = byte(skeLen)
+				copy(skeMsg[4:], skeBody.Bytes())
+				skeRec, err := tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, tls.VersionTLS12, skeMsg)
+				if err != nil {
+					return
+				}
+
+				shdRec, err := tlsutil.BuildTLSRecord(tlsutil.RecordTypeHandshake, tls.VersionTLS12, []byte{ftls.TypeServerHelloDone, 0, 0, 0})
+				if err != nil {
+					return
+				}
+
+				_, _ = serverConn.Write(append(append(shRec, skeRec...), shdRec...))
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			conn := dhetls.Client(clientConn, dhetls.Config{
+				MinVersion:   tls.VersionTLS12,
+				MaxVersion:   tls.VersionTLS12,
+				CipherSuites: []uint16{ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256},
+			})
+			err := conn.HandshakeContext(ctx)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }

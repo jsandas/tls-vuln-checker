@@ -19,6 +19,7 @@ import (
 
 const (
 	defaultCheckTimeout = 10 * time.Second
+	perAttemptTimeout   = 2 * time.Second
 	postTLSReadTimeout  = 500 * time.Millisecond
 )
 
@@ -215,7 +216,7 @@ func (o *Opossum) checkSMTPWithMode(ctx context.Context, host, port string, useD
 	}
 	defer conn.Close()
 
-	if err = tlsutil.ApplyDeadline(ctx, conn, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(ctx, conn, perAttemptTimeout); err != nil {
 		o.Vulnerable = result.Error
 
 		return err
@@ -302,7 +303,7 @@ func (o *Opossum) checkSTARTTLSDesyncWithMode(ctx context.Context, host, port st
 	}
 	defer conn.Close()
 
-	if err = tlsutil.ApplyDeadline(ctx, conn, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(ctx, conn, perAttemptTimeout); err != nil {
 		o.Vulnerable = result.Error
 
 		return err
@@ -353,6 +354,9 @@ func (o *Opossum) runSTARTTLSPipelineProbe(
 
 	var tlsReader *bufio.Reader
 	if useDHE {
+		hsCtx, cancel := context.WithTimeout(ctx, perAttemptTimeout)
+		defer cancel()
+
 		dheConn := dhetls.Client(&prefixedConn{Conn: conn, reader: reader}, dhetls.Config{
 			MinVersion:           tls.VersionTLS10,
 			MaxVersion:           tls.VersionTLS12,
@@ -360,7 +364,7 @@ func (o *Opossum) runSTARTTLSPipelineProbe(
 			CipherSuites:         dhetls.AllCipherSuites(),
 			ExtendedMasterSecret: true,
 		})
-		if err = dheConn.HandshakeContext(ctx); err != nil {
+		if err = dheConn.HandshakeContext(hsCtx); err != nil {
 			o.Vulnerable = result.NotVulnerable
 
 			return nil
@@ -510,7 +514,7 @@ func (o *Opossum) tryHTTPUpgrade(
 		return 0, nil, nil, false, err
 	}
 
-	if err = tlsutil.ApplyDeadline(ctx, conn, 2*time.Second); err != nil {
+	if err = tlsutil.ApplyDeadline(ctx, conn, perAttemptTimeout); err != nil {
 		_ = conn.Close()
 
 		return 0, nil, nil, false, err
@@ -557,6 +561,9 @@ func (o *Opossum) verifyTLSUpgrade(ctx context.Context, host string, conn net.Co
 	defer conn.Close()
 
 	if useDHE {
+		hsCtx, cancel := context.WithTimeout(ctx, perAttemptTimeout)
+		defer cancel()
+
 		dheConn := dhetls.Client(conn, dhetls.Config{
 			MinVersion:           tls.VersionTLS10,
 			MaxVersion:           tls.VersionTLS12,
@@ -564,7 +571,7 @@ func (o *Opossum) verifyTLSUpgrade(ctx context.Context, host string, conn net.Co
 			CipherSuites:         dhetls.AllCipherSuites(),
 			ExtendedMasterSecret: true,
 		})
-		if err := dheConn.HandshakeContext(ctx); err != nil {
+		if err := dheConn.HandshakeContext(hsCtx); err != nil {
 			o.Vulnerable = result.NotVulnerable
 			o.Signal = SignalNone
 
@@ -601,11 +608,11 @@ func (o *Opossum) verifyTLSUpgrade(ctx context.Context, host string, conn net.Co
 }
 
 func (o *Opossum) isImplicitTLSEndpoint(ctx context.Context, host, port string) bool {
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	conn, err := o.dialFunc()(probeCtx, "tcp", net.JoinHostPort(host, port))
+	goCtx, goCancel := context.WithTimeout(ctx, perAttemptTimeout)
+	conn, err := o.dialFunc()(goCtx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
+		goCancel()
+
 		return false
 	}
 
@@ -615,8 +622,9 @@ func (o *Opossum) isImplicitTLSEndpoint(ctx context.Context, host, port string) 
 		MinVersion:         tls.VersionTLS10,
 		ServerName:         tlsutil.ServerNameFromHost(host),
 	})
-	err = tlsConn.HandshakeContext(probeCtx)
+	err = tlsConn.HandshakeContext(goCtx)
 	_ = tlsConn.Close()
+	goCancel()
 	if err == nil {
 		return true
 	}
@@ -625,7 +633,10 @@ func (o *Opossum) isImplicitTLSEndpoint(ctx context.Context, host, port string) 
 		return false
 	}
 
-	dheRaw, err := o.dialFunc()(probeCtx, "tcp", net.JoinHostPort(host, port))
+	dheCtx, dheCancel := context.WithTimeout(ctx, perAttemptTimeout)
+	defer dheCancel()
+
+	dheRaw, err := o.dialFunc()(dheCtx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return false
 	}
@@ -639,7 +650,7 @@ func (o *Opossum) isImplicitTLSEndpoint(ctx context.Context, host, port string) 
 	})
 	defer dheConn.Close()
 
-	return dheConn.HandshakeContext(probeCtx) == nil
+	return dheConn.HandshakeContext(dheCtx) == nil
 }
 
 func buildUpgradeRequest(host, port, upgradeTokens string) string {

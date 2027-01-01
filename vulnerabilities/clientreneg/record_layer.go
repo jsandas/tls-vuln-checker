@@ -594,14 +594,15 @@ func xorChaChaNonce(implicitIV []byte, seq uint64) []byte {
 type renegTapConn struct {
 	net.Conn
 
-	gotServerHello            bool
-	serverRandom              []byte
-	serverSecureRenegotiation bool
-	serverEncrypted           bool
-	serverSeq                 uint64
-	serverLastCipherTail      []byte
-	serverRecordBuf           []byte
-	serverHandshakeBuf        []byte
+	gotServerHello             bool
+	serverRandom               []byte
+	serverSecureRenegotiation  bool
+	serverExtendedMasterSecret bool
+	serverEncrypted            bool
+	serverSeq                  uint64
+	serverLastCipherTail       []byte
+	serverRecordBuf            []byte
+	serverHandshakeBuf         []byte
 
 	clientEncrypted      bool
 	clientSeq            uint64
@@ -698,6 +699,7 @@ func (c *renegTapConn) parseServerHandshakeMessages() {
 				c.gotServerHello = true
 				c.serverRandom = append([]byte(nil), sh.Random...)
 				c.serverSecureRenegotiation = sh.SecureRenegotiationSupported
+				c.serverExtendedMasterSecret = sh.ExtendedMasterSecret
 			}
 		}
 	}

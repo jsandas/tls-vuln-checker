@@ -427,7 +427,7 @@ func (p *Profiler) probeCiphers(
 
 	for _, job := range jobs {
 		if err := ctx.Err(); err != nil {
-			ctxErr = err
+			recordCtxErr(err)
 			stopped = true
 
 			break
@@ -488,7 +488,7 @@ func (p *Profiler) probeCiphers(
 
 	for _, job := range goJobs {
 		if err := ctx.Err(); err != nil {
-			ctxErr = err
+			recordCtxErr(err)
 			stopped = true
 
 			break
@@ -760,13 +760,13 @@ func (p *Profiler) probeCipherGroupGo(
 			break
 		}
 
-		if !slices.Contains(discovered, state.CipherSuite) {
-			discovered = append(discovered, state.CipherSuite)
-		}
-
 		idx := slices.Index(remaining, state.CipherSuite)
 		if idx < 0 {
 			break
+		}
+
+		if !slices.Contains(discovered, state.CipherSuite) {
+			discovered = append(discovered, state.CipherSuite)
 		}
 
 		remaining = slices.Delete(remaining, idx, idx+1)
@@ -831,9 +831,6 @@ func (p *Profiler) probeCipherGroupRaw(
 
 		result, err := p.rawTLSHandshakeFunc()(ctx, timeout, host, port, version, remaining, nil)
 		if err != nil {
-			if isProtocolResponseError(err) {
-				responded = true
-			}
 			if parentErr := ctx.Err(); parentErr != nil {
 				return discovered, minDH, responded, parentErr
 			}
@@ -845,21 +842,21 @@ func (p *Profiler) probeCipherGroupRaw(
 			return discovered, minDH, responded, errors.New("raw probe returned nil result")
 		}
 
-		responded = true
 		if result.Protocol != version || result.Cipher == 0 {
 			break
-		}
-
-		if !slices.Contains(discovered, result.Cipher) {
-			discovered = append(discovered, result.Cipher)
-		}
-		if result.DHPrimeBits > 0 && (minDH == 0 || result.DHPrimeBits < minDH) {
-			minDH = result.DHPrimeBits
 		}
 
 		idx := slices.Index(remaining, result.Cipher)
 		if idx < 0 {
 			break
+		}
+
+		responded = true
+		if !slices.Contains(discovered, result.Cipher) {
+			discovered = append(discovered, result.Cipher)
+		}
+		if result.DHPrimeBits > 0 && (minDH == 0 || result.DHPrimeBits < minDH) {
+			minDH = result.DHPrimeBits
 		}
 
 		remaining = slices.Delete(remaining, idx, idx+1)
@@ -973,6 +970,7 @@ func simulatorCipherSuitesForVersion(version uint16) []uint16 {
 		// Legacy CBC & DHE suites
 		ftls.TLS_RSA_WITH_DES_CBC_SHA,
 		ftls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+		ftls.TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA,
 		ftls.TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA,
 		ftls.TLS_RSA_WITH_AES_128_CBC_SHA,
 		ftls.TLS_DHE_DSS_WITH_AES_128_CBC_SHA,
@@ -987,10 +985,15 @@ func simulatorCipherSuitesForVersion(version uint16) []uint16 {
 
 	if version == ftls.VersionTLS12 {
 		suites = append(suites,
+			ftls.TLS_DHE_DSS_WITH_AES_128_CBC_SHA256,
+			ftls.TLS_DHE_DSS_WITH_AES_256_CBC_SHA256,
 			ftls.TLS_DHE_RSA_WITH_AES_128_CBC_SHA256,
 			ftls.TLS_DHE_RSA_WITH_AES_256_CBC_SHA256,
+			ftls.TLS_DHE_DSS_WITH_AES_128_GCM_SHA256,
+			ftls.TLS_DHE_DSS_WITH_AES_256_GCM_SHA384,
 			ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
 			ftls.TLS_DHE_RSA_WITH_AES_256_GCM_SHA384,
+			ftls.TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 		)
 	}
 

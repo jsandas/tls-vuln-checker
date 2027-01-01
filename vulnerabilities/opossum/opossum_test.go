@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/textproto"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -754,6 +755,169 @@ func TestDHEOnlyOpossumFallback(t *testing.T) {
 		}
 		if check.Vulnerable != result.Vulnerable || check.Protocol != ProtocolSMTP || check.Signal != SignalSTARTTLSCommandInjection {
 			t.Fatalf("unexpected result: %+v", check)
+		}
+	})
+}
+
+type deadlineRecordingConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (c *deadlineRecordingConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *deadlineRecordingConn) maxDeadline() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var maxT time.Time
+	for _, d := range c.deadlines {
+		if d.After(maxT) {
+			maxT = d
+		}
+	}
+
+	return maxT
+}
+
+func TestDHEFallbackPreservesPerAttemptTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("verifyTLSUpgrade does not widen deadline to parent context", func(t *testing.T) {
+		t.Parallel()
+
+		cConn, sConn := net.Pipe()
+		defer sConn.Close()
+
+		go func() {
+			buf := make([]byte, 512)
+			_, _ = sConn.Read(buf)
+			// Stall until client deadline fires.
+			time.Sleep(3 * time.Second)
+		}()
+
+		start := time.Now()
+		recorded := &deadlineRecordingConn{Conn: cConn}
+		if err := recorded.SetDeadline(start.Add(100 * time.Millisecond)); err != nil {
+			t.Fatalf("SetDeadline: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		check := Opossum{}
+		if err := check.verifyTLSUpgrade(ctx, "example.com", recorded, true); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		elapsed := time.Since(start)
+		if check.Vulnerable != result.NotVulnerable {
+			t.Fatalf("expected NotVulnerable, got %s", check.Vulnerable)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("expected short socket deadline to fire promptly, took %v", elapsed)
+		}
+		if maxD := recorded.maxDeadline(); maxD.After(start.Add(perAttemptTimeout + 250*time.Millisecond)) {
+			t.Fatalf("DHE fallback widened deadline to %v (start+%v)", maxD, maxD.Sub(start))
+		}
+	})
+
+	t.Run("runSTARTTLSPipelineProbe does not widen deadline to parent context", func(t *testing.T) {
+		t.Parallel()
+
+		cConn, sConn := net.Pipe()
+		defer cConn.Close()
+		defer sConn.Close()
+
+		go func() {
+			r := bufio.NewReader(sConn)
+			_, _ = r.ReadString('\n') // STARTTLS
+			_, _ = r.ReadString('\n') // NOOP
+			_, _ = sConn.Write([]byte("220 Ready to start TLS\r\n"))
+			buf := make([]byte, 512)
+			_, _ = sConn.Read(buf)
+			time.Sleep(3 * time.Second)
+		}()
+
+		start := time.Now()
+		recorded := &deadlineRecordingConn{Conn: cConn}
+		if err := recorded.SetDeadline(start.Add(100 * time.Millisecond)); err != nil {
+			t.Fatalf("SetDeadline: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		check := Opossum{}
+		err := check.runSTARTTLSPipelineProbe(ctx, recorded, bufio.NewReader(recorded), "mail.example.com", starttlsSpec{
+			protocol:      ProtocolSMTP,
+			pipelinedCmds: "STARTTLS\r\nNOOP\r\n",
+			acceptPrefix:  "220 ",
+			injectPrefix:  "250",
+		}, true)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if check.Vulnerable != result.NotVulnerable {
+			t.Fatalf("expected NotVulnerable, got %s", check.Vulnerable)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("expected short socket deadline to fire promptly, took %v", elapsed)
+		}
+		if maxD := recorded.maxDeadline(); maxD.After(start.Add(perAttemptTimeout + 250*time.Millisecond)) {
+			t.Fatalf("DHE fallback widened deadline to %v (start+%v)", maxD, maxD.Sub(start))
+		}
+	})
+
+	t.Run("isImplicitTLSEndpoint gives DHE retry a fresh deadline", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			dials       atomic.Int32
+			goDeadline  time.Time
+			dheDeadline time.Time
+		)
+		check := Opossum{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				n := dials.Add(1)
+				dl, _ := ctx.Deadline()
+				if n == 1 {
+					goDeadline = dl
+					// Simulate Go TLS attempt taking noticeable time before returning an alert.
+					time.Sleep(150 * time.Millisecond)
+
+					return &testutil.StubConn{Data: []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}}, nil
+				}
+				dheDeadline = dl
+				cConn, sConn := net.Pipe()
+				go func() {
+					defer sConn.Close()
+					_ = sConn.SetDeadline(time.Now().Add(3 * time.Second))
+					_, _ = dhetest.Handshake(sConn, dhetest.ServerConfig{
+						Version:     tls.VersionTLS12,
+						CipherSuite: ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+					})
+				}()
+
+				return cConn, nil
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		if !check.isImplicitTLSEndpoint(ctx, "dh2048.badssl.com", "443") {
+			t.Fatal("expected implicit TLS DHE endpoint to be detected")
+		}
+		if !dheDeadline.After(goDeadline.Add(100 * time.Millisecond)) {
+			t.Fatalf("expected fresh DHE retry deadline after Go deadline: go=%v dhe=%v", goDeadline, dheDeadline)
 		}
 	})
 }

@@ -248,7 +248,7 @@ func (c *ClientInitiatedRenegotiation) probeRenegotiation(ctx context.Context, h
 
 	session.syncState(tap.clientSeq, tap.serverSeq, tap.clientLastCipherTail, tap.serverLastCipherTail)
 
-	renegHello, err := buildRenegotiationClientHello(host, state.Version, state.CipherSuite, tap.serverSecureRenegotiation, clientVerifyData)
+	renegHello, err := buildRenegotiationClientHello(host, state.Version, state.CipherSuite, tap.serverSecureRenegotiation, tap.serverExtendedMasterSecret, clientVerifyData)
 	if err != nil {
 		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
@@ -330,7 +330,7 @@ func (c *ClientInitiatedRenegotiation) probeRenegotiationDHE(ctx context.Context
 	session.syncState(dheConn.ClientSeq(), dheConn.ServerSeq(), dheConn.ClientLastCipherTail(), dheConn.ServerLastCipherTail())
 
 	secureReneg := dheConn.SecureRenegotiation()
-	renegHello, err := buildRenegotiationClientHello(host, dheConn.Version(), dheConn.CipherSuite(), secureReneg, dheConn.ClientVerifyData())
+	renegHello, err := buildRenegotiationClientHello(host, dheConn.Version(), dheConn.CipherSuite(), secureReneg, dheConn.ExtendedMasterSecret(), dheConn.ClientVerifyData())
 	if err != nil {
 		return probeOutcome{renegotiationMode: ModeNone}, err
 	}
@@ -391,7 +391,7 @@ func extractClientVerifyData(session *recordSession, finishedBody []byte) ([]byt
 func buildRenegotiationClientHello(
 	host string,
 	version, negotiatedSuite uint16,
-	secureReneg bool,
+	secureReneg, extendedMasterSecret bool,
 	clientVerifyData []byte,
 ) ([]byte, error) {
 	random := make([]byte, 32)
@@ -412,14 +412,15 @@ func buildRenegotiationClientHello(
 	}
 
 	msg := &ftls.ClientHelloMsg{
-		Vers:               version,
-		Random:             random,
-		SessionId:          []byte{},
-		ServerName:         tlsutil.ServerNameFromHost(host),
-		CipherSuites:       ciphers,
-		CompressionMethods: []uint8{ftls.CompressionNone},
-		SupportedPoints:    []uint8{ftls.PointFormatUncompressed},
-		SupportedCurves:    []ftls.CurveID{ftls.X25519, ftls.CurveP256, ftls.CurveP384},
+		Vers:                 version,
+		Random:               random,
+		SessionId:            []byte{},
+		ServerName:           tlsutil.ServerNameFromHost(host),
+		CipherSuites:         ciphers,
+		CompressionMethods:   []uint8{ftls.CompressionNone},
+		SupportedPoints:      []uint8{ftls.PointFormatUncompressed},
+		SupportedCurves:      []ftls.CurveID{ftls.X25519, ftls.CurveP256, ftls.CurveP384},
+		ExtendedMasterSecret: extendedMasterSecret,
 	}
 
 	if version >= ftls.VersionTLS12 {

@@ -59,7 +59,8 @@ func isDHESuite(suite uint16) bool {
 		return false
 	}
 
-	return strings.Contains(info.Name, "_DHE_") || strings.Contains(info.Name, "_DH_anon_")
+	return (strings.HasPrefix(info.Name, "TLS_DHE_") && !strings.Contains(info.Name, "_PSK_")) ||
+		strings.HasPrefix(info.Name, "TLS_DH_")
 }
 
 func (p *Profiler) performRawTLSHandshakeDefault(
@@ -144,10 +145,10 @@ func buildRawClientHelloRecord(
 		clientMsg.SupportedPoints = []uint8{ftls.PointFormatUncompressed}
 		clientMsg.SupportedCurves = []ftls.CurveID{ftls.X25519, ftls.CurveP256, ftls.CurveP384, ftls.CurveP521}
 		clientMsg.SupportedSignatureAlgorithms = []ftls.SignatureScheme{
-			ftls.PSSWithSHA256, ftls.ECDSAWithP256AndSHA256, ftls.PKCS1WithSHA256,
-			ftls.PSSWithSHA384, ftls.ECDSAWithP384AndSHA384, ftls.PKCS1WithSHA384,
-			ftls.PSSWithSHA512, ftls.ECDSAWithP521AndSHA512, ftls.PKCS1WithSHA512,
-			ftls.PKCS1WithSHA1, ftls.ECDSAWithSHA1,
+			ftls.PSSWithSHA256, ftls.ECDSAWithP256AndSHA256, ftls.PKCS1WithSHA256, ftls.SignatureScheme(0x0402),
+			ftls.PSSWithSHA384, ftls.ECDSAWithP384AndSHA384, ftls.PKCS1WithSHA384, ftls.SignatureScheme(0x0502),
+			ftls.PSSWithSHA512, ftls.ECDSAWithP521AndSHA512, ftls.PKCS1WithSHA512, ftls.SignatureScheme(0x0602),
+			ftls.PKCS1WithSHA1, ftls.ECDSAWithSHA1, ftls.SignatureScheme(0x0202),
 		}
 	case ftls.VersionTLS13:
 		recordVersion = ftls.VersionTLS10

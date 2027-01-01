@@ -405,8 +405,9 @@ func TestProbeRenegotiationEndToEnd(t *testing.T) {
 				return
 			}
 
-			// Read the encrypted renegotiation ClientHello record directly.
-			if _, _, _, err := tlsutil.ReadTLSRecord(serverConn); err != nil {
+			// Read and decrypt the encrypted renegotiation ClientHello record.
+			recType, _, recBody, err := tlsutil.ReadTLSRecord(serverConn)
+			if err != nil {
 				return
 			}
 
@@ -417,6 +418,15 @@ func TestProbeRenegotiationEndToEnd(t *testing.T) {
 
 			srvSess, err := newRecordSession(tls.VersionTLS12, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, ms, cr, tap.serverRandom)
 			if err != nil {
+				return
+			}
+			srvSess.clientSeq = tap.clientSeq
+			renegPT, err := srvSess.decryptClientRecordAtSeq(tap.clientSeq, recType, recBody)
+			if err != nil {
+				return
+			}
+			renegCH := &ftls.ClientHelloMsg{}
+			if !renegCH.Unmarshal(renegPT) || !renegCH.ExtendedMasterSecret {
 				return
 			}
 			// Swap server write keys into client encrypt fields.
@@ -524,7 +534,6 @@ func TestProbeRenegotiationEndToEnd(t *testing.T) {
 
 		runWithPostHandshakeErr := func(writeErr, deadlineErr error) (probeOutcome, error) {
 			clientConn, serverConn := net.Pipe()
-			var handshakeDone atomic.Bool
 			stopServer := make(chan struct{})
 			done := make(chan struct{})
 			go func() {
@@ -537,7 +546,6 @@ func TestProbeRenegotiationEndToEnd(t *testing.T) {
 					MaxVersion:   tls.VersionTLS12,
 				})
 				if srv.Handshake() == nil {
-					handshakeDone.Store(true)
 					<-stopServer
 				}
 			}()
@@ -545,7 +553,7 @@ func TestProbeRenegotiationEndToEnd(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 
-			wrapped := &postHandshakeErrConn{Conn: clientConn, handshakeDone: &handshakeDone, writeErr: writeErr, deadlineErr: deadlineErr}
+			wrapped := &postHandshakeErrConn{Conn: clientConn, writeErr: writeErr, deadlineErr: deadlineErr}
 			check := ClientInitiatedRenegotiation{
 				StartTLS: testutil.NoopStartTLS,
 				DialContext: func(context.Context, string, string) (net.Conn, error) {
@@ -576,9 +584,39 @@ func TestProbeRenegotiationEndToEnd(t *testing.T) {
 
 type postHandshakeErrConn struct {
 	net.Conn
-	handshakeDone *atomic.Bool
-	writeErr      error
-	deadlineErr   error
+	writeErr        error
+	deadlineErr     error
+	handshakeDone   atomic.Bool
+	readBuf         []byte
+	serverEncrypted bool
+}
+
+func (c *postHandshakeErrConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && !c.handshakeDone.Load() {
+		c.readBuf = append(c.readBuf, p[:n]...)
+		for len(c.readBuf) >= 5 {
+			recType := c.readBuf[0]
+			length := int(binary.BigEndian.Uint16(c.readBuf[3:5]))
+			total := 5 + length
+			if len(c.readBuf) < total {
+				break
+			}
+			c.readBuf = c.readBuf[total:]
+			if !c.serverEncrypted {
+				if recType == tlsRecordTypeChangeCipherSpec {
+					c.serverEncrypted = true
+				}
+			} else {
+				c.handshakeDone.Store(true)
+				c.readBuf = nil
+
+				break
+			}
+		}
+	}
+
+	return n, err
 }
 
 func (c *postHandshakeErrConn) Write(p []byte) (int, error) {
@@ -605,14 +643,45 @@ func TestClientRenegHelpers(t *testing.T) {
 		t.Fatal("expected default dialFunc and startTLSFunc to be non-nil")
 	}
 
-	hello12, err := buildRenegotiationClientHello("example.com", ftls.VersionTLS12, ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, true, bytes.Repeat([]byte{0x01}, 12))
+	hello12, err := buildRenegotiationClientHello("example.com", ftls.VersionTLS12, ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, true, true, bytes.Repeat([]byte{0x01}, 12))
 	if err != nil || len(hello12) == 0 {
 		t.Fatalf("buildRenegotiationClientHello TLS 1.2 failed: %v", err)
 	}
+	parsed12 := &ftls.ClientHelloMsg{}
+	if !parsed12.Unmarshal(hello12) || !parsed12.ExtendedMasterSecret {
+		t.Fatalf("expected TLS 1.2 renegotiation ClientHello to include EMS extension")
+	}
 
-	hello10, err := buildRenegotiationClientHello("127.0.0.1", ftls.VersionTLS10, ftls.TLS_RSA_WITH_AES_128_CBC_SHA, false, nil)
+	hello10, err := buildRenegotiationClientHello("127.0.0.1", ftls.VersionTLS10, ftls.TLS_RSA_WITH_AES_128_CBC_SHA, false, false, nil)
 	if err != nil || len(hello10) == 0 {
 		t.Fatalf("buildRenegotiationClientHello TLS 1.0 failed: %v", err)
+	}
+	parsed10 := &ftls.ClientHelloMsg{}
+	if !parsed10.Unmarshal(hello10) || parsed10.ExtendedMasterSecret {
+		t.Fatalf("expected TLS 1.0 renegotiation ClientHello to omit EMS extension")
+	}
+
+	// Verify renegTapConn captures ServerHello EMS flag accurately.
+	for _, ems := range []bool{true, false} {
+		sh := &ftls.ServerHelloMsg{
+			Vers:                 ftls.VersionTLS12,
+			Random:               make([]byte, 32),
+			CipherSuite:          ftls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			CompressionMethod:    ftls.CompressionNone,
+			ExtendedMasterSecret: ems,
+		}
+		shBytes, marshalErr := sh.Marshal()
+		if marshalErr != nil {
+			t.Fatalf("marshal ServerHello: %v", marshalErr)
+		}
+		tap := &renegTapConn{Conn: &testutil.StubConn{Data: testutil.BuildTLSRecord(t, tlsutil.RecordTypeHandshake, ftls.VersionTLS12, shBytes)}}
+		buf := make([]byte, 256)
+		if _, readErr := tap.Read(buf); readErr != nil {
+			t.Fatalf("tap.Read: %v", readErr)
+		}
+		if !tap.gotServerHello || tap.serverExtendedMasterSecret != ems {
+			t.Fatalf("renegTapConn EMS mismatch: got (%v, %v), want (true, %v)", tap.gotServerHello, tap.serverExtendedMasterSecret, ems)
+		}
 	}
 
 	client, server := makeSymmetricSessions(t, tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
@@ -748,6 +817,7 @@ func TestDHEOnlyRenegotiationFallback(t *testing.T) {
 	cases := []struct {
 		name               string
 		disableSecureReneg bool
+		disableEMS         bool
 		acceptReneg        bool
 		wantStatus         string
 		wantSecure         bool
@@ -755,6 +825,7 @@ func TestDHEOnlyRenegotiationFallback(t *testing.T) {
 	}{
 		{name: "secure accepted", disableSecureReneg: false, acceptReneg: true, wantStatus: result.Vulnerable, wantSecure: true, wantMode: ModeSecureClientInitiated},
 		{name: "insecure accepted", disableSecureReneg: true, acceptReneg: true, wantStatus: result.Vulnerable, wantSecure: false, wantMode: ModeInsecureClientInitiated},
+		{name: "no ems accepted", disableSecureReneg: false, disableEMS: true, acceptReneg: true, wantStatus: result.Vulnerable, wantSecure: true, wantMode: ModeSecureClientInitiated},
 		{name: "rejected", disableSecureReneg: false, acceptReneg: false, wantStatus: result.NotVulnerable, wantSecure: true, wantMode: ModeNone},
 	}
 
@@ -762,6 +833,7 @@ func TestDHEOnlyRenegotiationFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			var emsMismatch atomic.Bool
 			check := ClientInitiatedRenegotiation{
 				StartTLS: testutil.NoopStartTLS,
 				DialContext: func(context.Context, string, string) (net.Conn, error) {
@@ -773,6 +845,7 @@ func TestDHEOnlyRenegotiationFallback(t *testing.T) {
 							Version:            tls.VersionTLS12,
 							CipherSuite:        ftls.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
 							DisableSecureReneg: tc.disableSecureReneg,
+							DisableEMS:         tc.disableEMS,
 						})
 						if err != nil {
 							return
@@ -781,7 +854,14 @@ func TestDHEOnlyRenegotiationFallback(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if _, err = srvSess.Session.DecryptClientRecord(recType, body); err != nil {
+						renegPT, err := srvSess.Session.DecryptClientRecord(recType, body)
+						if err != nil {
+							return
+						}
+						renegCH := &ftls.ClientHelloMsg{}
+						if !renegCH.Unmarshal(renegPT) || renegCH.ExtendedMasterSecret != srvSess.ExtendedMasterSecret {
+							emsMismatch.Store(true)
+
 							return
 						}
 						if tc.acceptReneg {
@@ -817,6 +897,9 @@ func TestDHEOnlyRenegotiationFallback(t *testing.T) {
 
 			if err := check.CheckContext(ctx, "dh2048.badssl.com", "443"); err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+			if emsMismatch.Load() {
+				t.Fatal("renegotiation ClientHello EMS extension did not match initial session")
 			}
 			if check.Vulnerable != tc.wantStatus || check.SecureRenegotiation != tc.wantSecure || check.RenegotiationMode != tc.wantMode {
 				t.Fatalf("unexpected outcome: got (%s, %v, %s), want (%s, %v, %s)",

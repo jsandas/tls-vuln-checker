@@ -26,6 +26,7 @@ const (
 	alertDescCloseNotify uint8 = 0
 
 	maxDHExponentBits = 256
+	maxDHPrimeBits    = 8192
 )
 
 var (
@@ -170,10 +171,6 @@ func (c *Conn) HandshakeContext(ctx context.Context) error {
 		return err
 	}
 
-	if err = tlsutil.ApplyContextDeadline(ctx, c.conn); err != nil {
-		return err
-	}
-
 	cancelDone := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(cancelDone)
@@ -182,7 +179,6 @@ func (c *Conn) HandshakeContext(ctx context.Context) error {
 	defer func() {
 		if !stop() {
 			<-cancelDone
-			_ = tlsutil.ApplyContextDeadline(ctx, c.conn)
 		}
 	}()
 
@@ -634,10 +630,17 @@ func parseServerDHParams(body []byte) (*big.Int, *big.Int, *big.Int, error) {
 	if p.Cmp(bigTwo) <= 0 {
 		return nil, nil, nil, errors.New("dhetls: invalid dh_p")
 	}
-	if g.Cmp(bigTwo) < 0 || g.Cmp(p) >= 0 {
+	if p.Bit(0) == 0 {
+		return nil, nil, nil, errors.New("dhetls: invalid even dh_p")
+	}
+	if p.BitLen() > maxDHPrimeBits {
+		return nil, nil, nil, fmt.Errorf("dhetls: dh_p too large (%d bits, max %d)", p.BitLen(), maxDHPrimeBits)
+	}
+	pMinusOne := new(big.Int).Sub(p, bigOne)
+	if g.Cmp(bigTwo) < 0 || g.Cmp(pMinusOne) >= 0 {
 		return nil, nil, nil, errors.New("dhetls: invalid dh_g")
 	}
-	if ys.Cmp(bigOne) <= 0 || ys.Cmp(p) >= 0 {
+	if ys.Cmp(bigOne) <= 0 || ys.Cmp(pMinusOne) >= 0 {
 		return nil, nil, nil, errors.New("dhetls: invalid dh_Ys")
 	}
 

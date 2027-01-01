@@ -16,6 +16,9 @@ import (
 	"time"
 
 	"github.com/jsandas/tls-simulator/ftls"
+
+	"github.com/jsandas/tls-vuln-checker/v2/internal/dhetls"
+	"github.com/jsandas/tls-vuln-checker/v2/internal/testutil"
 )
 
 func TestBuildValidatesInputs(t *testing.T) {
@@ -666,8 +669,69 @@ func TestProbeCiphersGroupAndEliminateReducesConnections(t *testing.T) {
 		},
 	}
 	got, _, responded, err := badProber.probeCipherGroupRaw(context.Background(), time.Second, "example.com", "443", ftls.VersionTLS12, []uint16{ftls.TLS_RSA_WITH_AES_128_CBC_SHA})
-	if err != nil || !responded || len(got) != 1 || unofferedCalls.Load() != 1 {
-		t.Fatalf("expected single probe termination on unoffered suite, got suites=%v responded=%v calls=%d err=%v", got, responded, unofferedCalls.Load(), err)
+	if err != nil || responded || len(got) != 0 || unofferedCalls.Load() != 1 {
+		t.Fatalf("expected single probe termination ignoring unoffered suite, got suites=%v responded=%v calls=%d err=%v", got, responded, unofferedCalls.Load(), err)
+	}
+}
+
+func TestBuildAlertOnlyRawProbesDoNotSuppressGoFallback(t *testing.T) {
+	t.Parallel()
+
+	cert := testutil.GenerateSelfSignedCert(t)
+	allowed := []uint16{
+		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+	}
+
+	p := &Profiler{
+		Timeout:  defaultProbeTimeout,
+		StartTLS: testutil.NoopStartTLS,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			cConn, sConn := net.Pipe()
+			go func() {
+				defer sConn.Close()
+				_ = sConn.SetDeadline(time.Now().Add(3 * time.Second))
+				srv := tls.Server(sConn, &tls.Config{
+					Certificates: []tls.Certificate{cert},
+					MinVersion:   tls.VersionTLS12,
+					MaxVersion:   tls.VersionTLS12,
+					CipherSuites: allowed,
+				})
+				_ = srv.Handshake()
+			}()
+
+			return cConn, nil
+		},
+		performRawTLSHandshake: func(context.Context, time.Duration, string, string, uint16, []uint16, []uint8) (*rawHandshakeResult, error) {
+			return nil, &tlsAlertError{Level: 2, Description: 40}
+		},
+		performRawSSLv2Handshake: func(context.Context, time.Duration, string, string) (*rawSSLv2Result, error) {
+			return nil, &tlsAlertError{Level: 2, Description: 40}
+		},
+	}
+
+	profile, err := p.Build(context.Background(), "example.com", "443")
+	if err != nil {
+		t.Fatalf("unexpected build error: %v", err)
+	}
+
+	for _, suite := range allowed {
+		if !profile.SupportsCipherSuite(suite) {
+			t.Fatalf("expected Go fallback to discover suite 0x%04x despite raw alerts, got: %v", suite, profile.SupportedCipherSuites[tls.VersionTLS12])
+		}
+	}
+}
+
+func TestSimulatorCipherSuitesCoverDHEClient(t *testing.T) {
+	t.Parallel()
+
+	for _, version := range []uint16{ftls.VersionTLS10, ftls.VersionTLS11, ftls.VersionTLS12} {
+		candidates := simulatorCipherSuitesForVersion(version)
+		for _, suite := range dhetls.CipherSuitesForVersion(version) {
+			if !slices.Contains(candidates, suite) {
+				t.Fatalf("version 0x%04x: simulatorCipherSuitesForVersion missing dhetls suite 0x%04x", version, suite)
+			}
+		}
 	}
 }
 
